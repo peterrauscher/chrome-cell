@@ -29,17 +29,25 @@ until [[ "$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null)" == *'window id'* 
   sleep 0.2
 done
 
-# rm -rf removes a symlinked path or symlinks inside it, never their targets. Chrome saves
-# downloads outside the profile, in ~/Downloads, so an ephemeral reset clears that too.
+# CHROME_EPHEMERAL_PROFILE=1 resets the browser, not the machine: it clears the profile and
+# ~/Downloads (Chrome saves downloads outside the profile). Other files under /config (~/.pki,
+# crash reports, dotfiles) and processes started from the desktop survive a browser restart;
+# only a new container is clean. rm -rf removes a symlinked path or symlinks inside it, never
+# their targets.
 if [[ "${CHROME_EPHEMERAL_PROFILE:-0}" == 1 ]]; then
   rm -rf -- "${profile}" "${HOME:-/config}/Downloads" || storage_failure "cannot delete it"
 fi
 if ! { mkdir -p -- "${profile}" && chmod 0700 -- "${profile}"; }; then
   storage_failure "cannot create it or make it private to $(id -un)"
 fi
-# Catches a full or read-only volume before Chrome fails on it in less obvious ways.
-probe="${profile}/.chrome-cell-write-test"
-{ printf x >"${probe}" && rm -f -- "${probe}"; } 2>/dev/null || storage_failure "cannot write to it"
+# Catches a full or read-only volume before Chrome fails on it in less obvious ways. mktemp picks
+# a fresh name, so nothing left in the profile can make the test fail forever.
+probe="$(mktemp -p "${profile}" .write-test.XXXXXX 2>/dev/null)" || storage_failure "cannot write to it"
+if ! { printf x >"${probe}"; } 2>/dev/null; then
+  rm -f -- "${probe}"
+  storage_failure "cannot write to it"
+fi
+rm -f -- "${probe}"
 # A browser that died without shutting down (crash, SIGKILL, container restart) leaves locks
 # naming a pid and hostname that no longer exist, and Chrome then refuses the profile. s6 runs
 # exactly one browser per container, so any lock found here is stale.
@@ -54,7 +62,21 @@ else
 fi
 # Operator-supplied flags, split on any whitespace including newlines, without glob expansion
 # or shell evaluation. read returns 1 at the end of input, which is the expected case here.
-read -r -d '' -a extra_args <<<"${CHROME_FLAGS:-}" || true
+read -r -d '' -a requested_args <<<"${CHROME_FLAGS:-}" || true
+# The cell owns these switches: CHROME_FLAGS must not move DevTools, open it to web origins, move
+# the profile out of reach of the ephemeral wipe, or turn off a sandbox the pod's security
+# settings were chosen for. Chrome honours the last copy of a repeated switch, but Debian's
+# arm64 wrapper reorders arguments, so copies are dropped rather than outvoted. Chrome accepts
+# one or two leading dashes. "--" goes too: nothing after it would be read as a switch.
+owned='^--?(user-data-dir|remote-debugging-address|remote-debugging-port|remote-allow-origins|no-sandbox)(=|$)'
+extra_args=()
+for arg in "${requested_args[@]}"; do
+  if [[ "${arg}" == -- || "${arg}" =~ ${owned} ]]; then
+    log "ignoring CHROME_FLAGS entry ${arg}: reserved by the cell"
+  else
+    extra_args+=("${arg}")
+  fi
+done
 
 # Headed Chrome binds DevTools to loopback only; svc-cdp-proxy exposes it on CDP_PROXY_PORT.
 # Without --remote-allow-origins Chrome rejects DevTools WebSockets that carry an Origin header,
@@ -62,9 +84,6 @@ read -r -d '' -a extra_args <<<"${CHROME_FLAGS:-}" || true
 # switches keep timers and rendering running in tabs and windows nobody is looking at, which is
 # the normal case for an agent.
 exec /usr/local/bin/chrome-bin \
-  --user-data-dir="${profile}" \
-  --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port="${CDP_PORT:-9222}" \
   --no-first-run \
   --no-default-browser-check \
   --disable-search-engine-choice-screen \
@@ -74,6 +93,9 @@ exec /usr/local/bin/chrome-bin \
   --disable-backgrounding-occluded-windows \
   --disable-renderer-backgrounding \
   --disable-hang-monitor \
-  "${sandbox_args[@]}" \
   "${extra_args[@]}" \
+  --user-data-dir="${profile}" \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="${CDP_PORT:-9222}" \
+  "${sandbox_args[@]}" \
   "${LAUNCH_URL:-about:blank}"

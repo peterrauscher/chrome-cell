@@ -20,6 +20,8 @@ ARG TARGETARCH
 # Hardening of the base, kept to edits that do not fork its service scripts:
 # - sudo is purged and the base's known account passwords (abc:abc, kasm-user:kasm) are locked,
 #   so code running as the browser user cannot become root. No base init or service uses sudo.
+# - xterm, the only terminal, is purged: the base's openbox menu (persisted in /config by older
+#   images) launched it, giving anyone who drives the desktop a shell.
 # - KasmVNC's websocket backend (6901) listens on loopback only; nginx on 3000/3001 is the one
 #   way in. The sed must hit exactly one line, so a changed base fails the build instead of
 #   silently staying exposed.
@@ -60,7 +62,7 @@ RUN set -eux; \
       fonts-noto-color-emoji \
       fonts-noto-core \
       socat; \
-    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo; \
+    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo xterm; \
     passwd -l abc; \
     passwd -l kasm-user; \
     kasmvnc_run=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \

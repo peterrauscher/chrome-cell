@@ -1,0 +1,15 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# The base's init (init-kasmvnc-config, init-nginx, init-crontab-config) runs as root and creates,
+# copies over and chowns fixed paths under /config without refusing symlinks. A link the browser
+# user planted on a persistent volume, e.g. /config/.XDG -> /etc/passwd, would make root hand
+# its target to abc or overwrite it at the next start. Nothing legitimate keeps symlinks under
+# /config, and no abc process runs yet, so this removes them all before any base init step
+# (init-migrations, the first one, depends on this service; if this fails, the base init does
+# not run and the cell stays down). find never follows links, and rm on a link leaves its target
+# alone. The browser profile is skipped: Chrome keeps its lock links there, and launch-chrome
+# handles them as abc.
+set -euo pipefail
+
+find /config -xdev -path "${CHROME_PROFILE_DIR:-/config/chrome}" -prune -o -type l -print -exec rm -f -- {} + |
+  sed 's/^/[init-chrome-cell-links] removed symlink /'
