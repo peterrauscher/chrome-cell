@@ -1,0 +1,8 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# Forwards the pod network's CDP port to Chrome's loopback-only DevTools port. The listener is
+# independent of Chrome, so it keeps accepting while Chrome restarts; connections made in that
+# window fail fast. nodelay matters: CDP is many small request/response messages.
+exec s6-setuidgid abc socat \
+  "TCP-LISTEN:${CDP_PROXY_PORT},bind=0.0.0.0,reuseaddr,fork,nodelay" \
+  "TCP:127.0.0.1:${CDP_PORT},nodelay"

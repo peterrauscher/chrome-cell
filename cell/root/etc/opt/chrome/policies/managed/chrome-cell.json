@@ -1,0 +1,7 @@
+{
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "PasswordManagerEnabled": false,
+  "PrivacySandboxPromptEnabled": false,
+  "TranslateEnabled": false
+}

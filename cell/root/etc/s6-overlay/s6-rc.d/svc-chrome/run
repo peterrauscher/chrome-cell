@@ -1,0 +1,50 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# Runs the cell's browser in the KasmVNC X session. s6 restarts it whenever it exits (crash,
+# kill, or a human closing the window), at most once per second. s6 stops it with SIGINT
+# (down-signal): Chrome treats SIGTERM as session end and skips flushing cookies and locks.
+set -euo pipefail
+
+# s6-rc orders process starts but does not wait for readiness. Start the browser only once
+# openbox manages the display, so its window is decorated and maximized the same way every time.
+until [[ "$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null)" == *'window id'* ]]; do
+  sleep 0.2
+done
+
+install -d -o abc -g abc "${CHROME_PROFILE_DIR}"
+# A browser that died without shutting down (crash, SIGKILL, container restart) leaves locks
+# naming a pid and hostname that no longer exist, and Chrome then refuses the profile. s6 runs
+# exactly one browser per container, so any lock found here is stale.
+rm -f "${CHROME_PROFILE_DIR}"/Singleton{Cookie,Lock,Socket}
+
+if [[ "${CHROME_SANDBOX}" == 1 ]]; then
+  sandbox_args=()
+else
+  # --test-type suppresses the "unsupported command-line flag" infobar that --no-sandbox adds,
+  # which would shrink the viewport agents see.
+  sandbox_args=(--no-sandbox --test-type)
+fi
+# Operator-supplied flags, split on whitespace without glob expansion. s6's with-contenv unsets
+# variables whose value is empty, hence the default.
+read -r -a extra_args <<<"${CHROME_FLAGS:-}"
+
+# Headed Chrome binds DevTools to loopback only; svc-cdp-proxy exposes it on CDP_PROXY_PORT.
+# The background-throttling switches keep timers and rendering running in tabs and windows
+# nobody is looking at, which is the normal case for an agent.
+exec s6-setuidgid abc /usr/local/bin/chrome-bin \
+  --user-data-dir="${CHROME_PROFILE_DIR}" \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="${CDP_PORT}" \
+  --remote-allow-origins='*' \
+  --no-first-run \
+  --no-default-browser-check \
+  --disable-search-engine-choice-screen \
+  --hide-crash-restore-bubble \
+  --password-store=basic \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  --disable-hang-monitor \
+  "${sandbox_args[@]}" \
+  "${extra_args[@]}" \
+  "${LAUNCH_URL}"
