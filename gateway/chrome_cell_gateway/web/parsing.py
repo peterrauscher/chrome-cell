@@ -6,11 +6,13 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+import aiohttp
 from aiohttp import web
+from aiohttp.http_exceptions import HttpProcessingError
 
 from ..config import Settings
 from ..errors import InvalidRequest
-from ..models import LockOwner
+from ..models import MAX_TTL_SECONDS, LockOwner
 from ..sessions import AcquireRequest
 
 _ACQUIRE_FIELDS = frozenset({"pool", "cell", "ttlSeconds", "wait", "holder", "lock", "metadata"})
@@ -24,8 +26,15 @@ async def json_body(request: web.Request) -> dict[str, Any]:
     """The request body as a JSON object; an empty body is `{}`."""
     if not request.body_exists:
         return {}
+    if request.headers.get("Content-Encoding", "identity").lower() != "identity":
+        # The server leaves request bodies compressed so the desktop proxy can pass them on.
+        raise InvalidRequest("compressed request bodies are not supported")
     try:
-        body = await request.json(loads=json.loads)
+        raw = await request.read()
+    except (ConnectionError, aiohttp.ClientPayloadError, HttpProcessingError) as exc:
+        raise InvalidRequest(f"could not read the body: {type(exc).__name__}") from None
+    try:
+        body = json.loads(raw)
     except ValueError:
         raise InvalidRequest("body is not valid JSON") from None
     if not isinstance(body, dict):
@@ -36,8 +45,8 @@ async def json_body(request: web.Request) -> dict[str, Any]:
 def acquire_from_body(body: Mapping[str, Any], settings: Settings) -> AcquireRequest:
     _reject_unknown(body, _ACQUIRE_FIELDS)
     ttl = body.get("ttlSeconds", settings.default_ttl_seconds)
-    if not _is_int(ttl) or ttl < 0:
-        raise InvalidRequest("ttlSeconds must be a non-negative integer")
+    if not _is_int(ttl) or not 0 <= ttl <= MAX_TTL_SECONDS:
+        raise InvalidRequest(f"ttlSeconds must be an integer in [0, {MAX_TTL_SECONDS}]")
     lock = body.get("lock", LockOwner.AGENT.value)
     if lock not in (LockOwner.AGENT.value, LockOwner.HUMAN.value):
         raise InvalidRequest('lock must be "agent" or "human"')
@@ -88,7 +97,7 @@ def _is_int(value: object) -> bool:
 def _wait(value: object, settings: Settings) -> float:
     if not isinstance(value, int | float) or isinstance(value, bool) or not value >= 0:
         raise InvalidRequest("wait must be a non-negative number of seconds")
-    return min(float(value), float(settings.max_wait_seconds))
+    return float(min(value, settings.max_wait_seconds))
 
 
 def _optional_text(fields: Mapping[str, Any], name: str) -> str | None:

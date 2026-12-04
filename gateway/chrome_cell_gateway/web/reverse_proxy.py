@@ -1,10 +1,16 @@
-"""Verbatim HTTP and WebSocket reverse proxy (desktop and the DevTools frontend)."""
+"""HTTP and WebSocket reverse proxy to a cell (desktop, DevTools frontend).
+
+Request headers are rebuilt at this boundary: hop-by-hop headers, credentials (`Authorization`,
+the gateway cookie, the token query), `Origin`, `Referer` and any client-supplied forwarding
+headers never reach a cell. The gateway sets `Host` and the `X-Forwarded-*` headers itself.
+Bodies pass through as received: the server does not decompress requests (see app.py), so
+`Content-Encoding` and `Content-Length` still describe the bytes forwarded.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
 from urllib.parse import urlencode
 
 import aiohttp
@@ -12,8 +18,12 @@ from aiohttp import WSMsgType, web
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+from ..cdp import forwardable_close_code
+from ..cdp.discovery import HEARTBEAT_SECONDS
 from ..errors import UpstreamUnavailable
-from .auth import TOKEN_QUERY, strip_credentials
+from ..models import Cell
+from .auth import TOKEN_QUERY, without_token_cookie
+from .views import PublicBase
 
 log = logging.getLogger(__name__)
 
@@ -31,56 +41,54 @@ _HOP_BY_HOP = frozenset(
         "upgrade",
     }
 )
-# aiohttp negotiates these itself when it opens the upstream WebSocket.
-_WS_HANDSHAKE = frozenset(
-    {
-        "sec-websocket-key",
-        "sec-websocket-version",
-        "sec-websocket-extensions",
-        "sec-websocket-protocol",
-    }
-)
+_NOT_FORWARDED = _HOP_BY_HOP | {
+    "host",
+    "origin",
+    "referer",
+    "authorization",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    # aiohttp negotiates these itself when it opens the upstream WebSocket.
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-extensions",
+    "sec-websocket-protocol",
+}
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=10)
+_HANDSHAKE_SECONDS = 10
 
 
-async def proxy(
-    request: web.Request,
-    http: aiohttp.ClientSession,
-    origin: str,
-    raw_path: str,
-    *,
-    token: str | None,
-    track: Callable[[web.WebSocketResponse], object],
-    override_headers: Mapping[str, str] | None = None,
-) -> web.StreamResponse:
-    """Forward `request` to `origin` + `raw_path` (still percent-encoded) and stream back.
-
-    The query string passes through untouched unless it carries the gateway token.
-    """
+def upstream_url(origin: str, request: web.Request, raw_path: str) -> URL:
+    """`origin` + `raw_path` (still percent-encoded) + the query minus the token."""
     query = request.rel_url.raw_query_string
     if TOKEN_QUERY in request.query:
         query = urlencode([(k, v) for k, v in request.query.items() if k != TOKEN_QUERY])
-    upstream = URL(f"{origin}{raw_path}{'?' if query else ''}{query}", encoded=True)
-    headers = _forward_headers(request, token, override_headers)
-    if request.headers.get("Upgrade", "").lower() == "websocket":
-        return await _proxy_websocket(request, http, upstream, headers, track)
-    return await _proxy_http(request, http, upstream, headers)
+    return URL(f"{origin}{raw_path}{'?' if query else ''}{query}", encoded=True)
 
 
-def _forward_headers(
-    request: web.Request, token: str | None, override: Mapping[str, str] | None
-) -> CIMultiDict[str]:
-    headers = without_hop_by_hop(request.headers)
-    strip_credentials(headers, token)
-    headers.add("X-Forwarded-For", request.remote or "")
-    headers.setdefault("X-Forwarded-Proto", request.scheme)
-    headers.setdefault("X-Forwarded-Host", request.host)
-    if override:
-        headers.update(override)
+def upstream_headers(request: web.Request, base: PublicBase, host: str) -> CIMultiDict[str]:
+    named = {
+        token.strip().lower()
+        for value in request.headers.getall("Connection", ())
+        for token in value.split(",")
+    }
+    headers = CIMultiDict(
+        (k, v)
+        for k, v in request.headers.items()
+        if k.lower() not in _NOT_FORWARDED and k.lower() not in named
+    )
+    without_token_cookie(headers)
+    headers["Host"] = host
+    headers["X-Forwarded-For"] = request.remote or ""
+    headers["X-Forwarded-Proto"] = base.http.scheme
+    headers["X-Forwarded-Host"] = base.http.authority
     return headers
 
 
-def without_hop_by_hop(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
+def _response_headers(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     named = {
         token.strip().lower()
         for value in headers.getall("Connection", ())
@@ -93,13 +101,14 @@ def without_hop_by_hop(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     )
 
 
-async def _proxy_http(
-    request: web.Request, http: aiohttp.ClientSession, upstream: URL, headers: CIMultiDict[str]
+async def proxy_http(
+    request: web.Request, http: aiohttp.ClientSession, url: URL, headers: CIMultiDict[str]
 ) -> web.StreamResponse:
+    """Forward `request` and stream the answer back."""
     try:
-        upstream_resp = await http.request(
+        upstream = await http.request(
             request.method,
-            upstream,
+            url,
             headers=headers,
             data=request.content if request.body_exists else None,
             allow_redirects=False,
@@ -108,13 +117,13 @@ async def _proxy_http(
             timeout=_HTTP_TIMEOUT,
         )
     except (aiohttp.ClientError, TimeoutError) as exc:
-        raise UpstreamUnavailable(f"{upstream.host}: {type(exc).__name__}") from exc
-    async with upstream_resp:
-        response = web.StreamResponse(status=upstream_resp.status, reason=upstream_resp.reason)
-        response.headers.extend(without_hop_by_hop(upstream_resp.headers))
+        raise UpstreamUnavailable(f"{url.host}: {type(exc).__name__}") from exc
+    async with upstream:
+        response = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+        response.headers.extend(_response_headers(upstream.headers))
         await response.prepare(request)
         try:
-            async for chunk in upstream_resp.content.iter_any():
+            async for chunk in upstream.content.iter_any():
                 await response.write(chunk)
         except (aiohttp.ClientError, TimeoutError) as exc:
             # Too late for an error status: cut the connection so the client sees truncation.
@@ -126,67 +135,83 @@ async def _proxy_http(
         return response
 
 
-async def _proxy_websocket(
-    request: web.Request,
-    http: aiohttp.ClientSession,
-    upstream: URL,
-    headers: CIMultiDict[str],
-    track: Callable[[web.WebSocketResponse], object],
-) -> web.WebSocketResponse:
+async def connect_websocket(
+    request: web.Request, http: aiohttp.ClientSession, url: URL, headers: CIMultiDict[str]
+) -> aiohttp.ClientWebSocketResponse:
+    """The upstream half of a WebSocket proxy: bounded handshake, pings afterwards."""
     protocols = [
         p.strip()
         for value in request.headers.getall("Sec-WebSocket-Protocol", ())
         for p in value.split(",")
         if p.strip()
     ]
-    for name in _WS_HANDSHAKE:
-        headers.popall(name, None)
     try:
-        upstream_ws = await http.ws_connect(
-            upstream.with_scheme("wss" if upstream.scheme == "https" else "ws"),
-            headers=headers,
-            protocols=protocols,
-            max_msg_size=0,
-            timeout=aiohttp.ClientWSTimeout(ws_close=5),
-        )
+        async with asyncio.timeout(_HANDSHAKE_SECONDS):
+            return await http.ws_connect(
+                url.with_scheme("wss" if url.scheme == "https" else "ws"),
+                headers=headers,
+                protocols=protocols,
+                max_msg_size=0,
+                heartbeat=HEARTBEAT_SECONDS,
+                decode_text=False,
+                timeout=aiohttp.ClientWSTimeout(ws_close=5),
+            )
     except aiohttp.WSServerHandshakeError as exc:
-        raise UpstreamUnavailable(f"{upstream.host} refused the WebSocket: {exc.status}") from exc
+        raise UpstreamUnavailable(f"{url.host} refused the WebSocket: {exc.status}") from exc
     except (aiohttp.ClientError, TimeoutError) as exc:
-        raise UpstreamUnavailable(f"{upstream.host}: {type(exc).__name__}") from exc
-    async with upstream_ws:
-        client_ws = web.WebSocketResponse(
-            protocols=(upstream_ws.protocol,) if upstream_ws.protocol else (),
-            max_msg_size=0,
-            heartbeat=30,
-        )
-        track(client_ws)
-        await client_ws.prepare(request)
-        await relay(client_ws, upstream_ws)
-        return client_ws
+        raise UpstreamUnavailable(f"{url.host}: {type(exc).__name__}") from exc
 
 
-async def relay(client: web.WebSocketResponse, upstream: aiohttp.ClientWebSocketResponse) -> None:
-    """Copy frames both ways until either side closes, then close the other."""
+class WebSocketRelay:
+    """A SessionSocket relaying frames verbatim both ways, close codes included."""
 
-    async def pump(
-        source: web.WebSocketResponse | aiohttp.ClientWebSocketResponse,
-        sink: web.WebSocketResponse | aiohttp.ClientWebSocketResponse,
-    ) -> None:
-        async for msg in source:
-            if msg.type is WSMsgType.TEXT:
-                await sink.send_str(msg.data)
-            elif msg.type is WSMsgType.BINARY:
-                await sink.send_bytes(msg.data)
+    def __init__(self, client: web.WebSocketResponse, upstream: aiohttp.ClientWebSocketResponse):
+        self._client = client
+        self._upstream = upstream
+        self._client_code: int | None = None
+        self._client_message = b""
+        self._upstream_code: int | None = None
+        self._stop = asyncio.Event()
+        self._finished = asyncio.Event()
 
-    pumps = [
-        asyncio.create_task(pump(client, upstream)),
-        asyncio.create_task(pump(upstream, client)),
-    ]
-    try:
-        await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for task in pumps:
-            task.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
-        await upstream.close()
-        await client.close()
+    def session_changed(self, cell: Cell) -> None:
+        pass
+
+    async def close(self, code: int, message: str) -> None:
+        self._request_close(code, message)
+        await self._finished.wait()
+
+    def _request_close(self, code: int, message: str) -> None:
+        if self._client_code is None:
+            self._client_code = code
+            self._client_message = message.encode()
+        self._stop.set()
+
+    async def run(self) -> None:
+        pumps = [
+            asyncio.create_task(self._client_to_upstream()),
+            asyncio.create_task(self._upstream_to_client()),
+            asyncio.create_task(self._stop.wait()),
+        ]
+        try:
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in pumps:
+                task.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
+            await self._upstream.close(code=self._upstream_code or 1000)
+            await self._client.close(code=self._client_code or 1000, message=self._client_message)
+            self._finished.set()
+
+    async def _client_to_upstream(self) -> None:
+        async for msg in self._client:
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                await self._upstream.send_frame(msg.data, msg.type)
+        self._upstream_code = forwardable_close_code(self._client.close_code)
+
+    async def _upstream_to_client(self) -> None:
+        async for msg in self._upstream:
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                await self._client.send_frame(msg.data, msg.type)
+        code = forwardable_close_code(self._upstream.close_code)
+        self._request_close(code or 1011, "upstream closed")

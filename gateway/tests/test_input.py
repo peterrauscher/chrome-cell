@@ -46,3 +46,16 @@ def test_mouse_clicks_count_and_wheel_deltas() -> None:
     assert wheel["button"] == "none" and wheel["modifiers"] == 4
     with pytest.raises(InvalidInput):
         mouse_params({"event": "mouseMoved", "x": "1", "y": 2})
+
+
+def test_malformed_input_is_rejected_not_crashing() -> None:
+    for message in (
+        {"event": "mousePressed", "x": 1, "y": 2, "button": ["left"]},
+        {"event": "mouseMoved", "x": float("nan"), "y": 2},
+        {"event": "mousePressed", "x": 1, "y": 2, "clickCount": 10**400},
+        {"event": "mouseWheel", "x": 1, "y": 2, "deltaY": 10**400},
+    ):
+        with pytest.raises(InvalidInput):
+            mouse_params(message)
+    with pytest.raises(InvalidInput):
+        key_params({"event": "keyDown", "key": "a", "vk": "65"})

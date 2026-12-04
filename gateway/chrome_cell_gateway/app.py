@@ -12,10 +12,8 @@ import aiohttp
 from aiohttp import web
 
 from .cast import CastService
-from .cdp import soft_reset
 from .config import Settings
 from .metrics import Metrics
-from .models import Cell
 from .sessions import CLOSE_GOING_AWAY, SessionService
 from .store import (
     CellStore,
@@ -26,7 +24,7 @@ from .store import (
     TokenSource,
 )
 from .web import rest, streams
-from .web.auth import auth_middleware, token_cookie_hook
+from .web.auth import auth_middleware, no_referrer
 from .web.errors import error_middleware
 from .web.state import GATEWAY, Gateway, PauseLimits
 
@@ -76,24 +74,27 @@ def create_app(
 ) -> web.Application:
     middlewares = [error_middleware]
     if settings.token is not None:
-        middlewares.append(auth_middleware(settings.token))
-    app = web.Application(middlewares=middlewares, client_max_size=1024 * 1024)
-    if settings.token is not None:
-        app.on_response_prepare.append(token_cookie_hook(settings.public_url))
+        middlewares.append(auth_middleware(settings.token, settings.public_url))
+    app = web.Application(
+        middlewares=middlewares,
+        client_max_size=1024 * 1024,
+        # Request bodies stay as sent, so the desktop proxy forwards them verbatim with their
+        # Content-Encoding; the JSON API rejects compressed bodies instead.
+        handler_args={"auto_decompress": False},
+    )
+    app.on_response_prepare.append(no_referrer)
 
     async def lifecycle(app: web.Application) -> AsyncIterator[None]:
         metrics = Metrics()
-        # No pool limit: every proxied WebSocket holds one upstream connection for its life.
         http = aiohttp.ClientSession(
+            # No pool limit: every proxied WebSocket holds one upstream connection for its life.
             connector=aiohttp.TCPConnector(limit=0),
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
+            # Shared by every client: it must never keep one client's cell cookies for another.
+            cookie_jar=aiohttp.DummyCookieJar(),
         )
         store = store_factory(settings, http)
-
-        async def reset(cell: Cell) -> None:
-            await soft_reset(http, cell)
-
-        sessions = SessionService(store, metrics, reset, reap_interval=reap_interval)
+        sessions = SessionService(store, metrics, reap_interval=reap_interval)
         gateway = Gateway(
             settings=settings,
             metrics=metrics,

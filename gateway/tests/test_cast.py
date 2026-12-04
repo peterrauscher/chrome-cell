@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from aiohttp import ClientWebSocketResponse
+from aiohttp import ClientWebSocketResponse, WSMsgType
 
 from .conftest import eventually, static_gateway
 from .fake_cell import FakeCell
@@ -55,3 +55,19 @@ async def test_cast_streams_frames_and_applies_input_only_under_human_lock(
             await ws.send_json({"type": "bogus"})
             error = await _next(ws, "error")
             assert error["error"]["code"] == "invalid_request"
+
+
+async def test_cast_viewers_are_closed_when_the_browser_connection_dies(
+    fake_cell: FakeCell,
+) -> None:
+    async with static_gateway({"cell-0": fake_cell}) as client:
+        sid = (await (await client.post("/v1/sessions", json={})).json())["id"]
+        async with client.ws_connect(f"/v1/sessions/{sid}/cast") as ws:
+            await _next(ws, "frame")
+            await fake_cell.crash()
+            while (await ws.receive(timeout=2)).type is WSMsgType.TEXT:
+                pass
+            assert ws.close_code == 1011
+        # A new viewer gets a fresh hub on a live connection.
+        async with client.ws_connect(f"/v1/sessions/{sid}/cast") as ws:
+            await _next(ws, "frame")

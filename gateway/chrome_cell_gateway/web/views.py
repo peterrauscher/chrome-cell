@@ -40,6 +40,11 @@ class PublicBase:
     def secure(self) -> bool:
         return self.http.scheme == "https"
 
+    @property
+    def origin(self) -> str:
+        """The gateway's own origin, as browsers send it in `Origin`."""
+        return str(self.http.origin())
+
     def http_path(self, *segments: str) -> URL:
         return _join(self.http, segments)
 
@@ -80,6 +85,5 @@ def cell_json(cell: Cell, base: PublicBase) -> dict[str, Any]:
         "pool": cell.pool,
         "state": cell.state.value,
         "ready": cell.ready,
-        "onRelease": cell.on_release.value,
         "session": session_json(cell, base) if cell.session is not None else None,
     }

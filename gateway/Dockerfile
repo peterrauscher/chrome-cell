@@ -15,8 +15,8 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 COPY chrome_cell_gateway ./chrome_cell_gateway
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable
+# No cache here: uv would reuse a wheel built from an older copy of the same version.
+RUN uv sync --frozen --no-dev --no-editable --no-cache
 
 FROM ${PYTHON_IMAGE}
 RUN groupadd --system --gid 10001 gateway \

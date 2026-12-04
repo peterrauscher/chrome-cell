@@ -2,8 +2,9 @@
 
 It keeps the semantics the gateway relies on: a global resourceVersion, 409 on a stale
 `metadata.resourceVersion` in a patch, uid/resourceVersion delete preconditions, graceful
-deletion (deletionTimestamp first, removal on `finalize`), and 410 for watches that start
-before the compacted history.
+deletion (deletionTimestamp first, removal on `finalize`), 410 for watches that start before
+the compacted history, and selector-filtered watches that report a pod leaving the selector as
+DELETED and re-entering it as ADDED. Faults can be injected per request.
 """
 
 from __future__ import annotations
@@ -12,13 +13,15 @@ import asyncio
 import copy
 import json
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from yarl import URL
 
-from chrome_cell_gateway.models import ON_RELEASE_ANNOTATION, POOL_LABEL
+from chrome_cell_gateway.models import LEASE_ANNOTATION, POOL_LABEL
 
 CELL_LABELS = {"app.kubernetes.io/name": "chrome-cell"}
 
@@ -42,6 +45,20 @@ def _status(code: int, reason: str, message: str) -> web.Response:
     return web.json_response(body, status=code)
 
 
+@dataclass
+class Fault:
+    """What happens to the next matching request.
+
+    `commit`: apply the write before failing. `mode`: "500" answers 500, "truncate" sends half
+    a body and drops the connection, "hold" waits for `gate` before answering normally.
+    """
+
+    method: str
+    mode: str
+    commit: bool = True
+    gate: asyncio.Event | None = None
+
+
 class FakeKube:
     def __init__(self, namespace: str = "cells") -> None:
         self.namespace = namespace
@@ -50,6 +67,9 @@ class FakeKube:
         self.history: list[tuple[int, str, dict[str, Any]]] = []
         self.compacted = 0
         self.requests: list[tuple[str, str, Any]] = []
+        self.faults: list[Fault] = []
+        # Runs before a PATCH is applied: lets a test change the pod "concurrently".
+        self.before_patch: Callable[[str], None] | None = None
         self.watch_open = asyncio.Event()
         self._watchers: set[asyncio.Task[Any]] = set()
         self._changed = asyncio.Condition()
@@ -81,7 +101,6 @@ class FakeKube:
         *,
         pool: str = "pool",
         ready: bool = True,
-        on_release: str = "retain",
         annotations: dict[str, str] | None = None,
         labels: dict[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -93,7 +112,7 @@ class FakeKube:
                 "namespace": self.namespace,
                 "uid": str(uuid.uuid4()),
                 "labels": {**CELL_LABELS, POOL_LABEL: pool, **(labels or {})},
-                "annotations": {ON_RELEASE_ANNOTATION: on_release, **(annotations or {})},
+                "annotations": dict(annotations or {}),
             },
             "status": {
                 "phase": "Running",
@@ -118,12 +137,20 @@ class FakeKube:
         pod = merge_patch(pod, {"metadata": {"resourceVersion": str(self.version)}})
         self._record("DELETED", pod)
 
+    def recreate(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        """What the operator does after a release deleted the pod."""
+        self.finalize(name)
+        return self.add_pod(name, **kwargs)
+
     def lease_of(self, name: str) -> str | None:
-        return (
-            self.pods[name]["metadata"]
-            .get("annotations", {})
-            .get("chrome-cell.peterrauscher.dev/lease")
-        )
+        return self.pods[name]["metadata"].get("annotations", {}).get(LEASE_ANNOTATION)
+
+    def lease_id(self, name: str) -> str | None:
+        raw = self.lease_of(name)
+        return json.loads(raw)["id"] if raw else None
+
+    def terminating(self, name: str) -> bool:
+        return "deletionTimestamp" in self.pods[name]["metadata"]
 
     def hold_watches(self) -> None:
         """Watches stay open but deliver nothing: a lagging replica."""
@@ -133,14 +160,18 @@ class FakeKube:
         self._delivering.set()
         asyncio.get_running_loop().create_task(self._notify())
 
-    async def expire_history(self) -> None:
-        """Forget all history and drop every watch; resuming from an old version gets 410."""
-        self.compacted = self.version
+    def drop_watches(self) -> None:
+        """Cut every watch connection; history stays, so clients can resume."""
         for task in list(self._watchers):
             task.cancel()
 
-    def count(self, method: str, kind: str = "") -> int:
-        return sum(1 for m, k, _ in self.requests if m == method and k.startswith(kind))
+    async def expire_history(self) -> None:
+        """Forget all history and drop every watch; resuming from an old version gets 410."""
+        self.compacted = self.version
+        self.drop_watches()
+
+    def count(self, method: str, name: str = "") -> int:
+        return sum(1 for m, n, _ in self.requests if m == method and n.startswith(name))
 
     # Internals
 
@@ -166,19 +197,54 @@ class FakeKube:
             labels.get(k) == v for k, _, v in (term.partition("=") for term in selector.split(","))
         )
 
+    def _members_at(self, version: int, selector: str) -> set[str]:
+        members: set[str] = set()
+        for v, kind, pod in self.history:
+            if v > version:
+                break
+            name = pod["metadata"]["name"]
+            if kind != "DELETED" and self._selected(pod, selector):
+                members.add(name)
+            else:
+                members.discard(name)
+        return members
+
+    def _take_fault(self, method: str) -> Fault | None:
+        for fault in self.faults:
+            if fault.method == method:
+                self.faults.remove(fault)
+                return fault
+        return None
+
+    async def _answer(
+        self, request: web.Request, fault: Fault | None, body: dict[str, Any]
+    ) -> web.StreamResponse:
+        if fault is None:
+            return web.json_response(body)
+        if fault.mode == "500":
+            return _status(500, "InternalError", "etcd timed out")
+        if fault.mode == "hold":
+            assert fault.gate is not None
+            await fault.gate.wait()
+            return web.json_response(body)
+        raw = json.dumps(body).encode()
+        response = web.StreamResponse()
+        response.content_type = "application/json"
+        response.content_length = len(raw)
+        await response.prepare(request)
+        await response.write(raw[: len(raw) // 2])
+        assert request.transport is not None
+        request.transport.close()
+        return response
+
     async def _list_or_watch(self, request: web.Request) -> web.StreamResponse:
         selector = request.query.get("labelSelector", "")
         if request.query.get("watch") in ("1", "true"):
             return await self._watch(request, selector)
         self.requests.append(("LIST", "", selector))
         items = [copy.deepcopy(p) for p in self.pods.values() if self._selected(p, selector)]
-        return web.json_response(
-            {
-                "kind": "PodList",
-                "metadata": {"resourceVersion": str(self.version)},
-                "items": items,
-            }
-        )
+        body = {"kind": "PodList", "metadata": {"resourceVersion": str(self.version)}}
+        return web.json_response(body | {"items": items})
 
     async def _watch(self, request: web.Request, selector: str) -> web.StreamResponse:
         since = int(request.query["resourceVersion"])
@@ -194,16 +260,20 @@ class FakeKube:
         assert task is not None
         self._watchers.add(task)
         self.watch_open.set()
+        members = self._members_at(since, selector)
         timeout = float(request.query.get("timeoutSeconds", "60"))
         try:
             async with asyncio.timeout(timeout):
                 while True:
                     await self._delivering.wait()
                     for version, kind, pod in self.history:
-                        if version > since and self._selected(pod, selector):
-                            line = json.dumps({"type": kind, "object": pod}) + "\n"
+                        if version <= since:
+                            continue
+                        since = version
+                        event = self._membership_event(kind, pod, selector, members)
+                        if event is not None:
+                            line = json.dumps({"type": event, "object": pod}) + "\n"
                             await response.write(line.encode())
-                        since = max(since, version)
                     async with self._changed:
                         if self.version == since or not self._delivering.is_set():
                             await self._changed.wait()
@@ -213,33 +283,57 @@ class FakeKube:
             self._watchers.discard(task)
         return response
 
-    async def _get(self, request: web.Request) -> web.Response:
+    def _membership_event(
+        self, kind: str, pod: dict[str, Any], selector: str, members: set[str]
+    ) -> str | None:
+        """What a selector-filtered watch reports for one object change."""
+        name = pod["metadata"]["name"]
+        was = name in members
+        now = kind != "DELETED" and self._selected(pod, selector)
+        if now:
+            members.add(name)
+        else:
+            members.discard(name)
+        if was and now:
+            return "ADDED" if kind == "ADDED" else "MODIFIED"
+        if now:
+            return "ADDED"
+        return "DELETED" if was else None
+
+    async def _get(self, request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
         self.requests.append(("GET", name, None))
+        fault = self._take_fault("GET")
         pod = self.pods.get(name)
         if pod is None:
             return _status(404, "NotFound", f'pods "{name}" not found')
-        return web.json_response(pod)
+        return await self._answer(request, fault, copy.deepcopy(pod))
 
-    async def _patch(self, request: web.Request) -> web.Response:
+    async def _patch(self, request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
         if request.content_type != "application/merge-patch+json":
             return _status(415, "UnsupportedMediaType", request.content_type)
         patch = await request.json()
         self.requests.append(("PATCH", name, patch))
+        if self.before_patch is not None:
+            self.before_patch(name)
+        fault = self._take_fault("PATCH")
         pod = self.pods.get(name)
         if pod is None:
             return _status(404, "NotFound", f'pods "{name}" not found')
         expected = patch.get("metadata", {}).get("resourceVersion")
         if expected is not None and expected != pod["metadata"]["resourceVersion"]:
             return _status(409, "Conflict", "the object has been modified")
-        updated = merge_patch(pod, patch)
-        return web.json_response(self._commit("MODIFIED", updated))
+        if fault is not None and not fault.commit:
+            return await self._answer(request, fault, {})
+        updated = self._commit("MODIFIED", merge_patch(pod, patch))
+        return await self._answer(request, fault, copy.deepcopy(updated))
 
-    async def _delete(self, request: web.Request) -> web.Response:
+    async def _delete(self, request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
         options = await request.json() if request.body_exists else {}
         self.requests.append(("DELETE", name, options))
+        fault = self._take_fault("DELETE")
         pod = self.pods.get(name)
         if pod is None:
             return _status(404, "NotFound", f'pods "{name}" not found')
@@ -249,7 +343,9 @@ class FakeKube:
             return _status(409, "Conflict", "Precondition failed: UID")
         if preconditions.get("resourceVersion") not in (None, meta["resourceVersion"]):
             return _status(409, "Conflict", "Precondition failed: ResourceVersion")
+        if fault is not None and not fault.commit:
+            return await self._answer(request, fault, {})
         if "deletionTimestamp" not in meta:
             pod = merge_patch(pod, {"metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"}})
             pod = self._commit("MODIFIED", pod)
-        return web.json_response(pod)
+        return await self._answer(request, fault, copy.deepcopy(pod))

@@ -1,4 +1,4 @@
-from .client import CdpConnection, CdpError, soft_reset
+from .client import CdpConnection, CdpError, close_browser
 from .discovery import (
     browser_ws_url,
     connect_ws,
@@ -6,7 +6,7 @@ from .discovery import (
     rewrite_discovery,
     upstream_ws_url,
 )
-from .proxy import CdpProxy, PauseBuffer, PauseOverflow
+from .proxy import CdpProxy, PauseBuffer, PauseOverflow, forwardable_close_code
 
 __all__ = [
     "CdpConnection",
@@ -15,9 +15,10 @@ __all__ = [
     "PauseBuffer",
     "PauseOverflow",
     "browser_ws_url",
+    "close_browser",
     "connect_ws",
     "fetch_json",
+    "forwardable_close_code",
     "rewrite_discovery",
-    "soft_reset",
     "upstream_ws_url",
 ]

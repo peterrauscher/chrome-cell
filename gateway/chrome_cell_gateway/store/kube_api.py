@@ -14,6 +14,7 @@ import aiohttp
 from yarl import URL
 
 from ..errors import StoreUnavailable
+from ..models import is_dns_label
 from .base import CellGone, Conflict
 from .selector import LabelSelector
 
@@ -73,7 +74,7 @@ class KubeApi:
 
     async def get_pod(self, name: str) -> dict[str, Any] | None:
         try:
-            return await self._json("GET", self._pods / name)
+            return await self._json("GET", self._pod(name))
         except CellGone:
             return None
 
@@ -81,7 +82,7 @@ class KubeApi:
         """Raises Conflict when `patch` carries a stale metadata.resourceVersion."""
         return await self._json(
             "PATCH",
-            self._pods / name,
+            self._pod(name),
             data=json.dumps(patch),
             headers={"Content-Type": _MERGE_PATCH},
         )
@@ -95,7 +96,7 @@ class KubeApi:
         }
         return await self._json(
             "DELETE",
-            self._pods / name,
+            self._pod(name),
             data=json.dumps(options),
             headers={"Content-Type": "application/json"},
         )
@@ -128,6 +129,12 @@ class KubeApi:
                     raise ApiError(status.get("code", 500), status.get("message", "watch error"))
                 yield event
 
+    def _pod(self, name: str) -> URL:
+        # A name that is not one DNS label could address another API path once joined.
+        if not is_dns_label(name):
+            raise CellGone(f"{name!r} is not a valid pod name")
+        return self._pods / name
+
     async def _json(self, method: str, url: URL, **kwargs: Any) -> dict[str, Any]:
         async with self._request(method, url, timeout=_REQUEST_TIMEOUT, **kwargs) as resp:
             await _raise_for_status(resp)
@@ -150,6 +157,9 @@ class KubeApi:
             raise ApiError(0, str(exc)) from exc
         try:
             yield resp
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            # The body failed after the headers arrived: truncated, timed out or not JSON.
+            raise ApiError(resp.status, f"reading the response: {type(exc).__name__}") from exc
         finally:
             resp.release()
 

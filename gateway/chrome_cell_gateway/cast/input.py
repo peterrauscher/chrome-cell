@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 MOUSE_EVENTS = ("mouseMoved", "mousePressed", "mouseReleased", "mouseWheel")
@@ -37,6 +38,7 @@ _VIRTUAL_KEYS = {
 }
 # Keys whose text Chrome expects to differ from their `key` name.
 _KEY_TEXT = {"Enter": "\r", " ": " "}
+_MAX_TEXT = 64
 # Modifier bits per CDP: Alt=1, Ctrl=2, Meta=4, Shift=8.
 _SHIFT = 8
 
@@ -50,7 +52,7 @@ def mouse_params(message: dict[str, Any]) -> dict[str, Any]:
     if event not in MOUSE_EVENTS:
         raise InvalidInput(f"unknown mouse event {event!r}")
     button = message.get("button") or "none"
-    if button not in _BUTTONS:
+    if not isinstance(button, str) or button not in _BUTTONS:
         raise InvalidInput(f"unknown mouse button {button!r}")
     if event == "mouseWheel":
         button = "none"
@@ -63,7 +65,7 @@ def mouse_params(message: dict[str, Any]) -> dict[str, Any]:
     }
     if event in ("mousePressed", "mouseReleased"):
         # A click without a count is a single click; zero would make Chrome drop it.
-        params["clickCount"] = max(1, int(_number(message, "clickCount", 1)))
+        params["clickCount"] = _integer(message, "clickCount", 1, minimum=1, maximum=100)
     if event in ("mousePressed", "mouseMoved") and button != "none":
         # During a drag Chrome reads the held buttons from `buttons`, not `button`.
         params["buttons"] = _BUTTONS[button]
@@ -84,8 +86,7 @@ def key_params(message: dict[str, Any]) -> dict[str, Any]:
         text = _string(message, "text") or key
         return {"type": "char", "text": text, "unmodifiedText": text, "modifiers": modifiers}
     text = _key_text(key, _string(message, "text"), modifiers)
-    vk = message.get("vk")
-    vk = int(vk) if isinstance(vk, int | float) and vk else _virtual_key(key, code)
+    vk = _integer(message, "vk", 0, minimum=0, maximum=255) or _virtual_key(key, code)
     params: dict[str, Any] = {
         # keyDown with text also types it; rawKeyDown is the non-printing press.
         "type": ("keyDown" if text else "rawKeyDown") if event == "keyDown" else "keyUp",
@@ -136,11 +137,26 @@ def _number(message: dict[str, Any], name: str, default: float | None = None) ->
     value = message.get(name, default)
     if not isinstance(value, int | float) or isinstance(value, bool):
         raise InvalidInput(f"{name} must be a number")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise InvalidInput(f"{name} must be finite")
+    return number
+
+
+def _integer(
+    message: dict[str, Any], name: str, default: int, *, minimum: int, maximum: int
+) -> int:
+    value = message.get(name, default)
+    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value <= maximum:
+        raise InvalidInput(f"{name} must be an integer in [{minimum}, {maximum}]")
+    return value
 
 
 def _string(message: dict[str, Any], name: str) -> str:
     value = message.get(name, "")
-    if not isinstance(value, str):
-        raise InvalidInput(f"{name} must be a string")
+    if not isinstance(value, str) or len(value) > _MAX_TEXT:
+        raise InvalidInput(f"{name} must be a string of at most {_MAX_TEXT} characters")
     return value

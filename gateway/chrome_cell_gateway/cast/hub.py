@@ -23,17 +23,27 @@ log = logging.getLogger(__name__)
 SessionRenderer = Callable[[Cell], dict[str, Any]]
 
 _SCREENCAST = {"format": "jpeg", "quality": 60, "maxWidth": 1920, "maxHeight": 1080}
+# Control messages a viewer may have pending before it counts as not keeping up.
+_MAX_PENDING_CONTROLS = 32
+CLOSE_TOO_SLOW = 1013
+CLOSE_BROWSER_GONE = 1011
 
 
 class CastViewer:
-    """One dashboard socket. Control messages queue; frames overwrite, so a slow viewer skips
-    frames instead of buffering them. Messages queue until `start()` after the upgrade."""
+    """One dashboard socket.
+
+    Frames and session updates overwrite their pending predecessor, so a slow viewer skips
+    them instead of buffering. Other control messages queue, boundedly: a viewer that lets
+    too many pile up is closed. Nothing is written before `start()`, after the upgrade.
+    """
 
     def __init__(self, ws: web.WebSocketResponse, render: SessionRenderer) -> None:
         self.ws = ws
         self._render = render
         self._controls: deque[str] = deque()
+        self._session: str | None = None
         self._frame: str | None = None
+        self._overflow = False
         self._wake = asyncio.Event()
         self._writer: asyncio.Task[None] | None = None
 
@@ -41,11 +51,18 @@ class CastViewer:
         self._writer = asyncio.create_task(self._write(), name="cast-viewer-write")
 
     def send(self, message: dict[str, Any]) -> None:
-        self._controls.append(json.dumps(message))
+        if len(self._controls) >= _MAX_PENDING_CONTROLS:
+            self._overflow = True
+        else:
+            self._controls.append(json.dumps(message))
         self._wake.set()
 
-    def send_session(self, kind: str, cell: Cell) -> None:
-        self.send({"type": kind, "session": self._render(cell)})
+    def send_hello(self, cell: Cell) -> None:
+        self.send({"type": "hello", "session": self._render(cell)})
+
+    def send_session(self, cell: Cell) -> None:
+        self._session = json.dumps({"type": "session", "session": self._render(cell)})
+        self._wake.set()
 
     def send_error(self, code: str, message: str) -> None:
         self.send({"type": "error", "error": {"code": code, "message": message}})
@@ -55,7 +72,7 @@ class CastViewer:
         self._wake.set()
 
     async def close(self, code: int, message: str) -> None:
-        if self._writer is not None:
+        if self._writer is not None and self._writer is not asyncio.current_task():
             self._writer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._writer
@@ -67,8 +84,14 @@ class CastViewer:
             while True:
                 await self._wake.wait()
                 self._wake.clear()
+                if self._overflow:
+                    await self.ws.close(code=CLOSE_TOO_SLOW, message=b"viewer too slow")
+                    return
                 while self._controls:
                     await self.ws.send_str(self._controls.popleft())
+                if self._session is not None:
+                    message, self._session = self._session, None
+                    await self.ws.send_str(message)
                 if self._frame is not None:
                     frame, self._frame = self._frame, None
                     await self.ws.send_str(frame)
@@ -79,47 +102,49 @@ class CastViewer:
 class CastHub:
     """A SessionSocket owning one browser-level CDP connection for the screencast.
 
-    It follows the page a human would look at: the most recently opened page, and when that
-    one closes, the first page of /json/list (Chrome orders it by last activation).
+    It shows the most recently created page; when that one closes it falls back to the first
+    page of /json/list. If the browser connection ends, the hub closes itself and its viewers,
+    which reconnect to a fresh hub.
     """
 
     def __init__(
-        self, session_id: str, cell: Cell, http: aiohttp.ClientSession, cdp: CdpConnection
+        self,
+        session_id: str,
+        cell: Cell,
+        http: aiohttp.ClientSession,
+        on_closed: Callable[[CastHub], None],
     ) -> None:
         self.session_id = session_id
         self.cell = cell
+        self.closed = False
         self._http = http
-        self._cdp = cdp
+        self._on_closed = on_closed
+        self._cdp: CdpConnection | None = None
         self._viewers: set[CastViewer] = set()
         self._target: str | None = None
         self._page_session: str | None = None
         self._want: str | None = None
-        self._wake = asyncio.Event()
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._follower = asyncio.create_task(self._follow(), name="cast-follow")
-        self.closed = False
         # setDiscoverTargets replays every existing page as "created"; their order says
         # nothing about which one is in front, so the first pick comes from /json/list.
         self._discovered = False
+        self._wake = asyncio.Event()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._follower: asyncio.Task[None] | None = None
+        self._closing: asyncio.Task[None] | None = None
 
-    @classmethod
-    async def open(cls, session_id: str, cell: Cell, http: aiohttp.ClientSession) -> CastHub:
-        hub: CastHub | None = None
-
-        def on_event(method: str, params: dict[str, Any], session: str | None) -> None:
-            if hub is not None:
-                hub._on_event(method, params, session)
-
-        cdp = await CdpConnection.connect(http, cell, on_event)
-        hub = cls(session_id, cell, http, cdp)
+    async def open(self) -> None:
+        """Connect to the browser. On failure or cancellation nothing stays open."""
         try:
-            await cdp.send("Target.setDiscoverTargets", {"discover": True})
-        except CdpError:
-            await hub.close(1011, "browser unavailable")
+            self._cdp = await CdpConnection.connect(
+                self._http, self.cell, self._on_event, self._on_cdp_closed
+            )
+            self._follower = asyncio.create_task(self._follow(), name="cast-follow")
+            await self._cdp.send("Target.setDiscoverTargets", {"discover": True})
+        except BaseException:
+            await self.close(CLOSE_BROWSER_GONE, "browser unavailable")
             raise
-        hub._discovered = True
-        hub._follow_target(None)
-        return hub
+        self._discovered = True
+        self._follow_target(None)
 
     @property
     def viewers(self) -> set[CastViewer]:
@@ -127,28 +152,37 @@ class CastHub:
 
     def add(self, viewer: CastViewer) -> None:
         self._viewers.add(viewer)
-        viewer.send_session("hello", self.cell)
+        viewer.send_hello(self.cell)
 
     def session_changed(self, cell: Cell) -> None:
         self.cell = cell
         for viewer in self._viewers:
-            viewer.send_session("session", cell)
+            viewer.send_session(cell)
 
     async def close(self, code: int, message: str) -> None:
-        if self.closed:
-            return
+        """Idempotent; every caller returns once the hub and its viewers are closed."""
+        if self._closing is None:
+            self._closing = asyncio.ensure_future(self._close(code, message))
+        await asyncio.shield(self._closing)
+
+    async def _close(self, code: int, message: str) -> None:
         self.closed = True
-        self._follower.cancel()
-        for task in self._tasks:
+        tasks = [t for t in (self._follower, *self._tasks) if t is not None]
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(self._follower, *self._tasks, return_exceptions=True)
-        await self._cdp.close()
-        await asyncio.gather(*(viewer.close(code, message) for viewer in self._viewers))
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._cdp is not None:
+            await self._cdp.close()
+        await asyncio.gather(
+            *(viewer.close(code, message) for viewer in self._viewers), return_exceptions=True
+        )
+        self._on_closed(self)
 
     async def dispatch(self, message: dict[str, Any]) -> None:
         """Apply one input message; ignored unless a human holds the lock."""
         lease = self.cell.session
-        if lease is None or lease.lock is not LockOwner.HUMAN or self._page_session is None:
+        page = self._page_session
+        if lease is None or lease.lock is not LockOwner.HUMAN or page is None:
             return
         kind = message.get("kind")
         if kind == "mouse":
@@ -157,8 +191,17 @@ class CastHub:
             method, params = "Input.dispatchKeyEvent", key_params(message)
         else:
             raise InvalidInput(f"unknown input kind {kind!r}")
+        if self._cdp is None:
+            return
         with contextlib.suppress(CdpError):  # the page may be navigating or gone
-            await self._cdp.send(method, params, session_id=self._page_session)
+            await self._cdp.send(method, params, session_id=page)
+
+    def _on_cdp_closed(self) -> None:
+        if self._closing is None:
+            log.info("cast lost its browser connection", extra={"fields": self._fields()})
+            self._closing = asyncio.ensure_future(
+                self._close(CLOSE_BROWSER_GONE, "browser connection lost")
+            )
 
     def _on_event(self, method: str, params: dict[str, Any], session: str | None) -> None:
         match method:
@@ -193,10 +236,10 @@ class CastHub:
                     target = await self._most_recent_page()
                 if target is not None and target != self._target:
                     await self._switch(target)
-            except (CdpError, GatewayError) as exc:
+            except (CdpError, GatewayError, KeyError, TypeError) as exc:
                 log.info(
                     "screencast could not follow page",
-                    extra={"fields": {"session": self.session_id, "error": str(exc)}},
+                    extra={"fields": {**self._fields(), "error": str(exc)}},
                 )
 
     async def _most_recent_page(self) -> str | None:
@@ -204,6 +247,8 @@ class CastHub:
         return next((t["id"] for t in targets if t.get("type") == "page"), None)
 
     async def _switch(self, target: str) -> None:
+        if self._cdp is None:
+            return
         old = self._page_session
         self._target, self._page_session = target, None
         if old is not None:
@@ -216,13 +261,17 @@ class CastHub:
         self._page_session = session
         await self._cdp.send("Page.enable", session_id=session)
         await self._cdp.send("Page.startScreencast", _SCREENCAST, session_id=session)
-        log.debug("screencast following %s", target, extra={"fields": {"session": self.session_id}})
 
     async def _ack(self, session: str | None, frame: int) -> None:
+        if self._cdp is None:
+            return
         with contextlib.suppress(CdpError):
             await self._cdp.send(
                 "Page.screencastFrameAck", {"sessionId": frame}, session_id=session
             )
+
+    def _fields(self) -> dict[str, str]:
+        return {"session": self.session_id, "cell": self.cell.name}
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)

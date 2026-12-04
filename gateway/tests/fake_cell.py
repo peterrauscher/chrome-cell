@@ -1,8 +1,11 @@
-"""An in-process stand-in for a cell's CDP port (9223).
+"""An in-process stand-in for a cell: Chrome's DevTools port and the KasmVNC desktop.
 
-Like Chrome it rejects a Host that is neither an IP nor localhost, answers /json/version and
-/json/list, and serves browser- and page-level WebSockets that record every frame. Target and
-Page commands get plausible answers; everything else is acknowledged with an empty result.
+Like Chrome it rejects a Host that is neither an IP nor localhost and any WebSocket handshake
+carrying `Origin` (the image does not pass --remote-allow-origins). It answers /json/version
+and /json/list, serves browser- and page-level WebSockets that record every frame, and on
+`Browser.close` drops every socket and comes back as a new browser process (a new id, one blank
+page, no cookies) once `restart_gate` is open. The desktop part records the headers of every
+request and offers an echoing WebSocket.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
+
+APPSPOT = "https://chrome-devtools-frontend.appspot.com/serve_rev/@abc/inspector.html"
 
 
 @dataclass
@@ -49,30 +54,47 @@ class FakeCell:
     def __init__(self) -> None:
         self.browser_id = str(uuid.uuid4())
         self.pages: list[Page] = [Page(str(uuid.uuid4()))]
+        self.cookies: set[str] = set()
         self.connections: list[Connection] = []
         self.received = asyncio.Condition()
+        self.closes = 0
+        self.up = True
+        # Open: a closed browser comes back at once. Clear it to keep the browser down.
+        self.restart_gate = asyncio.Event()
+        self.restart_gate.set()
+        self.desktop_requests: list[web.Request] = []
         self._sessions = itertools.count(1)
         self._sockets: set[web.WebSocketResponse] = set()
+        self._restart: asyncio.Task[None] | None = None
         self.app = web.Application()
         self.app.router.add_get("/json/version", self._version)
         self.app.router.add_get("/json/list", self._list)
         self.app.router.add_get("/json", self._list)
         self.app.router.add_get("/devtools/{kind}/{id}", self._socket)
+        self.app.router.add_route("*", "/desktop/{rest:.*}", self._desktop)
         self.server = TestServer(self.app)
 
     @property
     def address(self) -> str:
-        return f"127.0.0.1:{self.server.port}"
+        # A DNS name, not an IP: cookie handling differs for names, as in Docker Compose.
+        return f"localhost:{self.server.port}"
 
     async def start(self) -> None:
         await self.server.start_server()
 
     async def close(self) -> None:
+        if self._restart is not None:
+            self._restart.cancel()
         await self.server.close()
 
     def agent_frames(self) -> list[str]:
-        """Frames from every connection except the gateway's own (cast, reset)."""
-        return [frame for conn in self.connections for frame in conn.frames]
+        """Frames on every DevTools connection but the gateway's own restart requests."""
+        return [
+            frame
+            for conn in self.connections
+            if "Browser.close" not in conn.methods()
+            for frame in conn.frames
+        ]
 
     async def wait_for_frames(self, count: int, timeout: float = 2.0) -> list[str]:
         async with asyncio.timeout(timeout), self.received:
@@ -84,7 +106,14 @@ class FakeCell:
         for ws in list(self._sockets):
             await ws.send_str(json.dumps(event))
 
+    async def crash(self) -> None:
+        """Drop every DevTools socket, as a dying browser does."""
+        for ws in list(self._sockets):
+            await ws.close()
+
     async def _version(self, request: web.Request) -> web.Response:
+        if not self.up:
+            return web.Response(status=502, text="browser is starting")
         if not _host_ok(request):
             return web.Response(status=500, text="Host header is specified and is not an IP")
         return web.json_response(
@@ -96,6 +125,8 @@ class FakeCell:
         )
 
     async def _list(self, request: web.Request) -> web.Response:
+        if not self.up:
+            return web.Response(status=502, text="browser is starting")
         if not _host_ok(request):
             return web.Response(status=500, text="Host header is specified and is not an IP")
         return web.json_response([self._target_json(page) for page in reversed(self.pages)])
@@ -107,12 +138,14 @@ class FakeCell:
             "url": page.url,
             "title": page.url,
             "webSocketDebuggerUrl": f"ws://localhost/devtools/page/{page.id}",
-            "devtoolsFrontendUrl": f"/devtools/inspector.html?ws=localhost/devtools/page/{page.id}",
+            "devtoolsFrontendUrl": f"{APPSPOT}?ws=localhost/devtools/page/{page.id}",
         }
 
     async def _socket(self, request: web.Request) -> web.StreamResponse:
-        if not _host_ok(request):
+        if not self.up or not _host_ok(request):
             return web.Response(status=500, text="Host header is specified and is not an IP")
+        if "Origin" in request.headers:
+            return web.Response(status=403, text="Rejected an incoming WebSocket connection")
         ws = web.WebSocketResponse(max_msg_size=0)
         await ws.prepare(request)
         conn = Connection(request.path)
@@ -137,6 +170,9 @@ class FakeCell:
         result: dict[str, Any] = {}
         before: list[dict[str, Any]] = []
         after: list[dict[str, Any]] = []
+        if method == "Browser.close":
+            self._begin_restart()
+            return
         if method == "Target.getTargets":
             result = {"targetInfos": [self._info(page) for page in self.pages]}
         elif method == "Target.createTarget":
@@ -146,6 +182,8 @@ class FakeCell:
         elif method == "Target.closeTarget":
             self.pages = [p for p in self.pages if p.id != params["targetId"]]
             result = {"success": True}
+        elif method == "Network.setCookie":
+            self.cookies.add(params["name"])
         elif method == "Target.setDiscoverTargets":
             before = [
                 {"method": "Target.targetCreated", "params": {"targetInfo": self._info(page)}}
@@ -166,6 +204,32 @@ class FakeCell:
             await ws.send_str(json.dumps(reply))
         for event in after:
             await ws.send_str(json.dumps(event))
+
+    def _begin_restart(self) -> None:
+        self.closes += 1
+        self.up = False
+        self._restart = asyncio.get_running_loop().create_task(self._come_back())
+
+    async def _come_back(self) -> None:
+        await self.crash()
+        await self.restart_gate.wait()
+        self.browser_id = str(uuid.uuid4())
+        self.pages = [Page(str(uuid.uuid4()))]
+        self.cookies = set()
+        self.up = True
+
+    async def _desktop(self, request: web.Request) -> web.StreamResponse:
+        self.desktop_requests.append(request)
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            async for msg in ws:
+                if msg.type is WSMsgType.TEXT:
+                    await ws.send_str(msg.data)
+            return ws
+        response = web.json_response({"path": request.path, "query": request.query_string})
+        response.set_cookie("kasm", "viewer-" + request.headers.get("X-Viewer", "?"))
+        return response
 
     @staticmethod
     def _info(page: Page) -> dict[str, Any]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 
 import aiohttp
 import pytest
@@ -64,7 +64,20 @@ async def fake_cell() -> AsyncIterator[FakeCell]:
 class Replica:
     store: KubernetesCellStore
     sessions: SessionService
-    resets: list[tuple[str, str | None]] = field(default_factory=list)
+
+
+class RecordingSocket:
+    """A SessionSocket that only records what happens to it."""
+
+    def __init__(self) -> None:
+        self.closed: tuple[int, str] | None = None
+        self.seen: list[Cell] = []
+
+    def session_changed(self, cell: Cell) -> None:
+        self.seen.append(cell)
+
+    async def close(self, code: int, message: str) -> None:
+        self.closed = (code, message)
 
 
 @asynccontextmanager
@@ -80,20 +93,14 @@ async def replica(
         vnc_port=3000,
         backoff=Backoff(0.01, 0.05),
     )
-    resets: list[tuple[str, str | None]] = []
-
-    async def reset(cell: Cell) -> None:
-        # Records whether the lease was still on the pod when the reset ran.
-        resets.append((cell.name, kube.lease_of(cell.name)))
-
-    sessions = SessionService(store, Metrics(), reset, clock=clock, reap_interval=reap_interval)
+    sessions = SessionService(store, Metrics(), clock=clock, reap_interval=reap_interval)
     await store.start()
     await eventually(lambda: store.synced)
     await sessions.start()
     try:
-        yield Replica(store, sessions, resets)
+        yield Replica(store, sessions)
     finally:
-        await sessions.stop()
+        await sessions.stop(grace=0)
         await store.stop()
 
 
@@ -111,14 +118,15 @@ async def static_gateway(
             name: StaticEndpoints(cdp_address=cell.address, vnc_address=cell.address)
             for name, cell in cells.items()
         }
-        return StaticCellStore(endpoints, http, probe_interval=0.05)
+        return StaticCellStore(endpoints, http, probe_interval=0.05, recycle_poll=0.01)
 
     app = create_app(settings, store_factory=store_factory, pause_limits=pause_limits)
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
         store = app[GATEWAY].store
-        await eventually(lambda: all(cell.ready for cell in store.cells()))
+        # Startup recycles every browser before its cell becomes idle.
+        await eventually(lambda: all(cell.idle for cell in store.cells()))
         yield client
     finally:
         await client.close()

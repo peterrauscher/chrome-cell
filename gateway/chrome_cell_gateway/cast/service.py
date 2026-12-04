@@ -5,24 +5,34 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
 from aiohttp import WSMsgType, web
 
 from ..errors import GatewayError, InvalidRequest
-from ..sessions import SessionService
+from ..sessions import SessionService, SocketKind
 from .hub import CastHub, CastViewer, SessionRenderer
 from .input import InvalidInput
 
 log = logging.getLogger(__name__)
 
 
+@dataclass
+class _Join:
+    """Serializes hub creation per session; removed when nobody is joining."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class CastService:
     def __init__(self, sessions: SessionService, http: aiohttp.ClientSession) -> None:
         self._sessions = sessions
         self._http = http
-        self._hubs: dict[str, asyncio.Task[CastHub]] = {}
+        self._hubs: dict[str, CastHub] = {}
+        self._joins: dict[str, _Join] = {}
 
     async def serve(
         self,
@@ -35,10 +45,9 @@ class CastService:
 
         Raises GatewayError before the upgrade when the session or its browser is missing.
         """
-        hub = await self._hub(session_id)
         viewer = CastViewer(ws, render)
-        # Registered before the upgrade so the hub cannot close as viewer-less meanwhile.
-        hub.add(viewer)
+        # Joined before the upgrade, so the hub cannot close as viewer-less meanwhile.
+        hub = await self._join(session_id, viewer)
         try:
             await ws.prepare(request)
             if hub.closed:
@@ -49,52 +58,50 @@ class CastService:
                 if msg.type is not WSMsgType.TEXT:
                     continue
                 try:
-                    await self._handle(hub, viewer, msg.data)
+                    await self._handle(hub, msg.data)
                 except GatewayError as exc:
                     viewer.send_error(exc.code, exc.message)
         finally:
             hub.viewers.discard(viewer)
             await viewer.close(1000, "")
             if not hub.viewers:
-                await self._close_hub(hub, 1000, "")
+                await hub.close(1000, "")
         return ws
 
-    async def _hub(self, session_id: str) -> CastHub:
-        while True:
-            task = self._hubs.get(session_id)
-            if task is None:
-                task = asyncio.create_task(self._open(session_id))
-                self._hubs[session_id] = task
-                task.add_done_callback(lambda t: self._forget_failed(session_id, t))
-            hub = await asyncio.shield(task)
-            if not hub.closed:
+    async def _join(self, session_id: str, viewer: CastViewer) -> CastHub:
+        join = self._joins.setdefault(session_id, _Join())
+        join.users += 1
+        try:
+            async with join.lock:
+                hub = self._hubs.get(session_id)
+                if hub is None or hub.closed:
+                    hub = await self._open(session_id)
+                    self._hubs[session_id] = hub
+                hub.add(viewer)
                 return hub
-            # Closed between lookup and use; the done callback or _close_hub forgot it.
-            if self._hubs.get(session_id) is task:
-                del self._hubs[session_id]
+        finally:
+            join.users -= 1
+            if not join.users:
+                del self._joins[session_id]
 
     async def _open(self, session_id: str) -> CastHub:
-        cell = await self._sessions.resolve(session_id)
-        hub = await CastHub.open(session_id, cell, self._http)
+        """A connected hub attached to the session; nothing stays open if this fails."""
+        cell = await self._sessions.authorize(session_id)
+        hub = CastHub(session_id, cell, self._http, self._hub_closed)
+        await hub.open()
         try:
-            self._sessions.attach(hub, cell, session_id)
-        except GatewayError:
+            self._sessions.attach(hub, cell, kind=SocketKind.CAST)
+        except BaseException:
             await hub.close(1000, "session ended")
             raise
         return hub
 
-    def _forget_failed(self, session_id: str, task: asyncio.Task[CastHub]) -> None:
-        if (task.cancelled() or task.exception()) and self._hubs.get(session_id) is task:
-            del self._hubs[session_id]
-
-    async def _close_hub(self, hub: CastHub, code: int, message: str) -> None:
-        task = self._hubs.get(hub.session_id)
-        if task is not None and task.done() and not task.exception() and task.result() is hub:
+    def _hub_closed(self, hub: CastHub) -> None:
+        if self._hubs.get(hub.session_id) is hub:
             del self._hubs[hub.session_id]
-        self._sessions.detach(hub, hub.session_id)
-        await hub.close(code, message)
+        self._sessions.detach(hub, hub.cell.name)
 
-    async def _handle(self, hub: CastHub, viewer: CastViewer, raw: str) -> None:
+    async def _handle(self, hub: CastHub, raw: str) -> None:
         try:
             message: Any = json.loads(raw)
         except json.JSONDecodeError:
@@ -104,8 +111,8 @@ class CastService:
         kind = message.get("type")
         if kind == "lock":
             holder = message.get("holder") or ""
-            if not isinstance(holder, str):
-                raise InvalidRequest("holder must be a string")
+            if not isinstance(holder, str) or len(holder) > 253:
+                raise InvalidRequest("holder must be a string of at most 253 characters")
             await self._sessions.lock(hub.session_id, holder)
         elif kind == "unlock":
             await self._sessions.unlock(hub.session_id)

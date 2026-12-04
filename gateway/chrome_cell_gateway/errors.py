@@ -38,11 +38,6 @@ class CellNotFound(GatewayError):
     code = "cell_not_found"
 
 
-class PoolNotFound(GatewayError):
-    status = 404
-    code = "pool_not_found"
-
-
 class CellBusy(GatewayError):
     status = 409
     code = "cell_busy"

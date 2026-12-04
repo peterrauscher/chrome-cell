@@ -12,14 +12,22 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-ANNOTATION_PREFIX = "chrome-cell.peterrauscher.dev/"
-LEASE_ANNOTATION = ANNOTATION_PREFIX + "lease"
-DRAINING_ANNOTATION = ANNOTATION_PREFIX + "draining"
-ON_RELEASE_ANNOTATION = ANNOTATION_PREFIX + "on-release"
+LEASE_ANNOTATION = "chrome-cell.peterrauscher.dev/lease"
+# Set with the lease so a PodDisruptionBudget can refuse evictions of cells in use.
+LEASED_LABEL = "chrome-cell.peterrauscher.dev/leased"
 POOL_LABEL = "app.kubernetes.io/instance"
 
 STATIC_POOL = "default"
 HUMAN_LOCK_HOLDER = "human"
+# Far enough for any real session, near enough that the expiry stays a valid datetime.
+MAX_TTL_SECONDS = 10 * 365 * 24 * 3600
+
+# secrets.token_urlsafe(16): 22 characters of the URL-safe base64 alphabet.
+_NONCE_BYTES = 16
+_SESSION_ID = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?)\.([A-Za-z0-9_-]{22})$"
+)
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
 
 
 class LockOwner(StrEnum):
@@ -27,15 +35,9 @@ class LockOwner(StrEnum):
     HUMAN = "human"
 
 
-class OnRelease(StrEnum):
-    DELETE = "delete"
-    RETAIN = "retain"
-
-
 class CellState(StrEnum):
     IDLE = "idle"
     LEASED = "leased"
-    DRAINING = "draining"
     UNREADY = "unready"
 
 
@@ -59,9 +61,14 @@ def _expiry(now: datetime, ttl_seconds: int) -> datetime | None:
 
 
 def cell_of_session(session_id: str) -> str | None:
-    """Session ids are `<cell>.<nonce>`; the nonce never contains a dot."""
-    cell, dot, nonce = session_id.rpartition(".")
-    return cell if dot and cell and nonce else None
+    """The cell named by a well-formed session id `<cell>.<nonce>`, else None."""
+    match = _SESSION_ID.match(session_id)
+    return match.group(1) if match else None
+
+
+def is_dns_label(name: str) -> bool:
+    """Pod names of cells are RFC 1123 labels; anything else never reaches the API server."""
+    return _DNS_LABEL.match(name) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +94,7 @@ class Lease:
         now: datetime,
     ) -> Lease:
         return cls(
-            id=f"{cell}.{secrets.token_urlsafe(16)}",
+            id=f"{cell}.{secrets.token_urlsafe(_NONCE_BYTES)}",
             holder=holder,
             lock=lock,
             lock_holder=(holder or HUMAN_LOCK_HOLDER) if lock is LockOwner.HUMAN else "",
@@ -170,7 +177,8 @@ def _natural_key(name: str) -> tuple[str | int, ...]:
 
 def version_number(version: str) -> int | None:
     # Kubernetes resourceVersions are opaque strings, but every real API server issues etcd
-    # revisions. Like client-go's mutation cache we order by them when they parse.
+    # revisions, which grow across all objects. Like client-go's mutation cache, the store
+    # orders observations by them when they parse.
     try:
         return int(version)
     except ValueError:
@@ -185,8 +193,8 @@ class Cell:
     vnc_address: str
     ready: bool
     terminating: bool
-    draining: bool
-    on_release: OnRelease
+    # The pod reached a terminal phase (Failed/Succeeded): its browser will never come back.
+    stopped: bool
     # True when the lease annotation exists, even if it failed to parse into `lease`.
     leased: bool
     lease: Lease | None
@@ -195,13 +203,11 @@ class Cell:
 
     @property
     def state(self) -> CellState:
-        if self.leased and not self.terminating:
-            return CellState.LEASED
-        if self.draining:
-            return CellState.DRAINING
-        if not self.ready or self.terminating:
+        if self.terminating:
             return CellState.UNREADY
-        return CellState.IDLE
+        if self.leased:
+            return CellState.LEASED
+        return CellState.IDLE if self.ready else CellState.UNREADY
 
     @property
     def idle(self) -> bool:
@@ -209,7 +215,7 @@ class Cell:
 
     @property
     def session(self) -> Lease | None:
-        """The live session. A terminating pod's lease has already been released."""
+        """The live session. A terminating pod is gone, whatever annotations it carries."""
         return None if self.terminating else self.lease
 
     def holds(self, session_id: str) -> bool:
@@ -217,12 +223,17 @@ class Cell:
         return session is not None and session.id == session_id
 
     @property
+    def owner(self) -> tuple[str, str | None] | None:
+        """Who the cell's browser belongs to right now: (pod uid, session id or None).
+
+        Sockets opened under one owner are closed as soon as the owner changes.
+        """
+        if self.terminating:
+            return None
+        if self.lease is not None:
+            return (self.uid, self.lease.id)
+        return (self.uid, "unreadable lease" if self.leased else None)
+
+    @property
     def sort_key(self) -> tuple[str, tuple[str | int, ...]]:
         return (self.pool, _natural_key(self.name))
-
-    def is_older_than(self, other: Cell) -> bool:
-        """True when `self` is a stale copy of the same object `other` describes."""
-        if self.uid != other.uid:
-            return False
-        mine, theirs = version_number(self.version), version_number(other.version)
-        return mine is not None and theirs is not None and mine < theirs

@@ -1,4 +1,4 @@
-"""A small CDP client for the gateway's own use: soft reset and the screencast."""
+"""A small CDP client for the gateway's own use: the screencast and browser restarts."""
 
 from __future__ import annotations
 
@@ -26,19 +26,29 @@ class CdpError(Exception):
 
 
 class CdpConnection:
-    def __init__(self, ws: aiohttp.ClientWebSocketResponse, on_event: EventHandler | None) -> None:
+    def __init__(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        on_event: EventHandler | None,
+        on_close: Callable[[], None] | None,
+    ) -> None:
         self._ws = ws
         self._on_event = on_event
+        self._on_close = on_close
         self._ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._reader = asyncio.create_task(self._read(), name="cdp-client-read")
 
     @classmethod
     async def connect(
-        cls, http: aiohttp.ClientSession, cell: Cell, on_event: EventHandler | None = None
+        cls,
+        http: aiohttp.ClientSession,
+        cell: Cell,
+        on_event: EventHandler | None = None,
+        on_close: Callable[[], None] | None = None,
     ) -> Self:
         ws = await connect_ws(http, await browser_ws_url(http, cell))
-        return cls(ws, on_event)
+        return cls(ws, on_event, on_close)
 
     @property
     def closed(self) -> bool:
@@ -86,34 +96,40 @@ class CdpConnection:
             async for msg in self._ws:
                 if msg.type is not aiohttp.WSMsgType.TEXT:
                     continue
-                data = json.loads(msg.data)
-                if "id" in data:
-                    reply = self._pending.get(data["id"])
-                    if reply is None or reply.done():
-                        continue
-                    if "error" in data:
-                        reply.set_exception(CdpError(data["error"].get("message", "error")))
-                    else:
-                        reply.set_result(data.get("result") or {})
-                elif self._on_event is not None:
-                    try:
-                        self._on_event(
-                            data.get("method", ""), data.get("params") or {}, data.get("sessionId")
-                        )
-                    except Exception:
-                        log.exception("CDP event handler failed")
+                self._dispatch(json.loads(msg.data))
+        except (aiohttp.ClientError, ConnectionError, ValueError) as exc:
+            log.info("CDP connection failed", extra={"fields": {"error": repr(exc)}})
         finally:
             for reply in self._pending.values():
                 if not reply.done():
                     reply.set_exception(CdpError("connection closed"))
+            if self._on_close is not None:
+                self._on_close()
+
+    def _dispatch(self, data: dict[str, Any]) -> None:
+        if "id" in data:
+            reply = self._pending.get(data["id"])
+            if reply is None or reply.done():
+                return
+            if "error" in data:
+                reply.set_exception(CdpError(data["error"].get("message", "error")))
+            else:
+                reply.set_result(data.get("result") or {})
+        elif self._on_event is not None:
+            try:
+                self._on_event(
+                    data.get("method", ""), data.get("params") or {}, data.get("sessionId")
+                )
+            except Exception:
+                log.exception("CDP event handler failed")
 
 
-async def soft_reset(http: aiohttp.ClientSession, cell: Cell, timeout: float = 10.0) -> None:
-    """Leave the browser with a single blank tab for the next session (retain policy)."""
+async def close_browser(http: aiohttp.ClientSession, cell: Cell, timeout: float = 5.0) -> None:
+    """Ask the browser to exit; the cell's supervisor starts a fresh one.
+
+    Chrome usually drops the connection instead of answering, so only failing to reach the
+    browser at all is an error.
+    """
     async with asyncio.timeout(timeout), await CdpConnection.connect(http, cell) as cdp:
-        targets = (await cdp.send("Target.getTargets"))["targetInfos"]
-        blank = await cdp.send("Target.createTarget", {"url": "about:blank"})
-        for target in targets:
-            if target["type"] == "page" and target["targetId"] != blank["targetId"]:
-                with contextlib.suppress(CdpError):  # the page may close on its own meanwhile
-                    await cdp.send("Target.closeTarget", {"targetId": target["targetId"]})
+        with contextlib.suppress(CdpError):
+            await cdp.send("Browser.close", timeout=timeout)
