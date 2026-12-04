@@ -3,25 +3,41 @@
 # loopback and forwarded to the network on 9223.
 #
 # Debian is the base because it ships a real, security-maintained Chromium deb for arm64 (Ubuntu
-# only has a snap) and Google's Chrome deb installs on it for amd64. The tag is LinuxServer's
-# immutable version tag: the kasmvnc base family is no longer rebuilt upstream, so this image
-# applies Debian's security updates itself.
-FROM ghcr.io/linuxserver/baseimage-kasmvnc:debianbookworm-876361b9-ls121
+# only has a snap) and Google's Chrome deb installs on it for amd64. The kasmvnc base family is
+# no longer rebuilt upstream: the base is pinned by digest (the tag is for readers), and this
+# image applies Debian's security updates itself.
+FROM ghcr.io/linuxserver/baseimage-kasmvnc:debianbookworm-876361b9-ls121@sha256:c6129530811450448ab760064b27e111fb3351fc3222af652f605a48eb518ed7
 
 ARG TARGETARCH
 
 # The base's docker and nodesource apt repos are dropped: nothing here installs from them, and a
 # third-party repo going away must not break `apt-get update` (the jammy base failed exactly so).
-# The Chrome deb's postinst rewrites its own repo entry and key at the same paths used here.
+# Google's key file is trusted only if its one primary key is the Linux Packages Signing
+# Authority; new signing subkeys under it are expected. The Chrome deb's postinst then rewrites
+# its own repo entry and key at the same paths used here.
 # Upgrades keep config files the base modified (e.g. openbox's rc.xml) instead of prompting.
+#
+# Hardening of the base, kept to edits that do not fork its service scripts:
+# - sudo is purged and the base's known account passwords (abc:abc, kasm-user:kasm) are locked,
+#   so code running as the browser user cannot become root. No base init or service uses sudo.
+# - KasmVNC's websocket backend (6901) listens on loopback only; nginx on 3000/3001 is the one
+#   way in. The sed must hit exactly one line, so a changed base fails the build instead of
+#   silently staying exposed.
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list \
       /usr/share/keyrings/docker.asc /usr/share/keyrings/nodesource.gpg; \
     case "${TARGETARCH}" in \
       amd64) \
-        curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
-          | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg; \
+        export GNUPGHOME="$(mktemp -d)"; \
+        curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o "${GNUPGHOME}/google.asc"; \
+        primary_keys="$(gpg --show-keys --with-colons "${GNUPGHOME}/google.asc" \
+          | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')"; \
+        [ "${primary_keys}" = EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796 ] \
+          || { echo "unexpected Google signing key(s): ${primary_keys}" >&2; exit 1; }; \
+        gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg "${GNUPGHOME}/google.asc"; \
+        rm -rf "${GNUPGHOME}"; \
+        unset GNUPGHOME; \
         echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
           > /etc/apt/sources.list.d/google-chrome.list; \
         browser='google-chrome-stable'; \
@@ -44,16 +60,23 @@ RUN set -eux; \
       fonts-noto-color-emoji \
       fonts-noto-core \
       socat; \
+    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo; \
+    passwd -l abc; \
+    passwd -l kasm-user; \
+    kasmvnc_run=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
+    [ "$(grep -c -- '-interface 0.0.0.0' "${kasmvnc_run}")" = 1 ]; \
+    sed -i 's/-interface 0\.0\.0\.0/-interface 127.0.0.1/' "${kasmvnc_run}"; \
     ln -s "${browser_bin}" /usr/local/bin/chrome-bin; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt /var/log/dpkg.log
 
 COPY root/ /
 
-# Defaults for the knobs the cell reads. CHROME_FLAGS (extra Chrome switches) defaults to empty:
-# s6 drops empty variables anyway, so it is not declared here.
+# Defaults for the knobs the cell reads, for `docker inspect` readers. The scripts apply the same
+# defaults themselves because s6 drops empty variables. CHROME_FLAGS defaults to empty.
 ENV TITLE=chrome-cell \
     CHROME_PROFILE_DIR=/config/chrome \
+    CHROME_EPHEMERAL_PROFILE=0 \
     CDP_PORT=9222 \
     CDP_PROXY_PORT=9223 \
     LAUNCH_URL=about:blank \
@@ -68,5 +91,6 @@ ENV S6_KILL_GRACETIME=500
 # 3000/3001 (KasmVNC http/https) come from the base image.
 EXPOSE 9223
 
+# Healthy means exactly 200, the same criterion as Kubernetes readiness and the gateway.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --start-interval=1s \
-  CMD curl -fsS -o /dev/null "http://127.0.0.1:${CDP_PROXY_PORT}/json/version" || exit 1
+  CMD [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${CDP_PROXY_PORT:-9223}/json/version")" = 200 ]

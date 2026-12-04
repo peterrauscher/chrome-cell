@@ -1,0 +1,79 @@
+#!/bin/bash
+# Prepares the profile and execs the cell's browser. svc-chrome runs this as abc and reruns it
+# whenever the browser exits. Every variable gets its default here, at the point of use: s6
+# drops empty variables, and an empty value must not crash-loop the cell.
+set -euo pipefail
+
+profile="${CHROME_PROFILE_DIR:-/config/chrome}"
+
+log() {
+  echo "[svc-chrome] $*" >&2
+}
+
+# A broken profile volume does not heal within a second; retry it slowly instead. exec, so the
+# stop signal reaches sleep directly instead of waiting for bash's foreground child.
+storage_failure() {
+  log "profile ${profile} is unusable: $1; retrying in 30 s"
+  exec sleep 30
+}
+
+# s6-rc orders process starts but does not wait for readiness. Start the browser only once
+# openbox manages the display, so its window is decorated and maximized the same way every time.
+export DISPLAY="${DISPLAY:-:1}"
+wm_deadline=$((SECONDS + 60))
+until [[ "$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null)" == *'window id'* ]]; do
+  if ((SECONDS >= wm_deadline)); then
+    log "no window manager on display ${DISPLAY} after 60 s; retrying"
+    exit 1
+  fi
+  sleep 0.2
+done
+
+# rm -rf removes a symlinked path or symlinks inside it, never their targets. Chrome saves
+# downloads outside the profile, in ~/Downloads, so an ephemeral reset clears that too.
+if [[ "${CHROME_EPHEMERAL_PROFILE:-0}" == 1 ]]; then
+  rm -rf -- "${profile}" "${HOME:-/config}/Downloads" || storage_failure "cannot delete it"
+fi
+if ! { mkdir -p -- "${profile}" && chmod 0700 -- "${profile}"; }; then
+  storage_failure "cannot create it or make it private to $(id -un)"
+fi
+# Catches a full or read-only volume before Chrome fails on it in less obvious ways.
+probe="${profile}/.chrome-cell-write-test"
+{ printf x >"${probe}" && rm -f -- "${probe}"; } 2>/dev/null || storage_failure "cannot write to it"
+# A browser that died without shutting down (crash, SIGKILL, container restart) leaves locks
+# naming a pid and hostname that no longer exist, and Chrome then refuses the profile. s6 runs
+# exactly one browser per container, so any lock found here is stale.
+rm -f -- "${profile}"/Singleton{Cookie,Lock,Socket} || storage_failure "cannot remove stale locks"
+
+if [[ "${CHROME_SANDBOX:-0}" == 1 ]]; then
+  sandbox_args=()
+else
+  # --test-type suppresses the "unsupported command-line flag" infobar that --no-sandbox adds,
+  # which would shrink the viewport agents see.
+  sandbox_args=(--no-sandbox --test-type)
+fi
+# Operator-supplied flags, split on any whitespace including newlines, without glob expansion
+# or shell evaluation. read returns 1 at the end of input, which is the expected case here.
+read -r -d '' -a extra_args <<<"${CHROME_FLAGS:-}" || true
+
+# Headed Chrome binds DevTools to loopback only; svc-cdp-proxy exposes it on CDP_PROXY_PORT.
+# Without --remote-allow-origins Chrome rejects DevTools WebSockets that carry an Origin header,
+# so web pages cannot drive the browser; CDP clients send none. The background-throttling
+# switches keep timers and rendering running in tabs and windows nobody is looking at, which is
+# the normal case for an agent.
+exec /usr/local/bin/chrome-bin \
+  --user-data-dir="${profile}" \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="${CDP_PORT:-9222}" \
+  --no-first-run \
+  --no-default-browser-check \
+  --disable-search-engine-choice-screen \
+  --hide-crash-restore-bubble \
+  --password-store=basic \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  --disable-hang-monitor \
+  "${sandbox_args[@]}" \
+  "${extra_args[@]}" \
+  "${LAUNCH_URL:-about:blank}"
