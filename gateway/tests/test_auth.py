@@ -4,12 +4,20 @@ from typing import Any
 
 import pytest
 from aiohttp import WSServerHandshakeError
+from aiohttp.test_utils import TestClient
 
 from .conftest import static_gateway
 from .fake_cell import FakeCell
 
 TOKEN = "s3cret-token"
 BEARER = {"Authorization": f"Bearer {TOKEN}"}
+
+
+async def _lease(client: TestClient) -> str:
+    """The desktop and DevTools are only served while their cell is leased."""
+    created = await client.post("/v1/sessions", headers=BEARER)
+    assert created.status == 201
+    return (await created.json())["id"]
 
 
 @pytest.mark.parametrize(
@@ -47,6 +55,7 @@ async def test_open_paths_need_no_token(fake_cell: FakeCell) -> None:
 
 async def test_desktop_query_token_is_traded_for_a_scoped_cookie(fake_cell: FakeCell) -> None:
     async with static_gateway({"cell-0": fake_cell}, token=TOKEN) as client:
+        await _lease(client)
         redirect = await client.get(
             "/desktop/cell-0/index.html",
             params={"token": TOKEN, "autoconnect": "1"},
@@ -75,6 +84,7 @@ async def test_desktop_query_token_is_traded_for_a_scoped_cookie(fake_cell: Fake
 
 async def test_cookie_websocket_needs_the_gateway_origin(fake_cell: FakeCell) -> None:
     async with static_gateway({"cell-0": fake_cell}, token=TOKEN) as client:
+        await _lease(client)
         client.session.cookie_jar.update_cookies({"chrome_cell_token": TOKEN})
         own = f"http://{client.host}:{client.port}"
         for origin in ("https://evil.example", None):
@@ -94,6 +104,7 @@ async def test_cell_never_sees_credentials_or_client_forwarding_headers(
     fake_cell: FakeCell,
 ) -> None:
     async with static_gateway({"cell-0": fake_cell}, token=TOKEN) as client:
+        await _lease(client)
         await client.post(
             f"/desktop/cell-0/app.js?token={TOKEN}&v=2",
             headers={
@@ -119,6 +130,7 @@ async def test_cell_never_sees_credentials_or_client_forwarding_headers(
 
 async def test_cell_cookies_are_not_shared_between_clients(fake_cell: FakeCell) -> None:
     async with static_gateway({"cell-0": fake_cell}) as client:
+        await _lease(client)
         first = await client.get("/desktop/cell-0/", headers={"X-Viewer": "a"})
         assert "kasm=viewer-a" in first.headers["Set-Cookie"]
         client.session.cookie_jar.clear()
@@ -133,3 +145,43 @@ async def test_websocket_accepts_query_token(fake_cell: FakeCell) -> None:
         async with client.ws_connect(f"/v1/connect?token={TOKEN}") as ws:
             await ws.send_str('{"id":1,"method":"Browser.getVersion"}')
             assert (await ws.receive(timeout=2)).json()["id"] == 1
+
+
+async def test_desktop_is_served_only_while_the_cell_is_leased(fake_cell: FakeCell) -> None:
+    async with static_gateway({"cell-0": fake_cell}) as client:
+        idle = await client.get("/desktop/cell-0/")
+        assert idle.status == 409
+        assert (await idle.json())["error"]["code"] == "cell_not_leased"
+        assert (await client.get("/desktop/nope/")).status == 404
+        await _lease(client)
+        assert (await client.get("/desktop/cell-0/")).status == 200
+
+
+async def test_devtools_is_a_second_cookie_zone(fake_cell: FakeCell) -> None:
+    async with static_gateway({"cell-0": fake_cell}, token=TOKEN) as client:
+        sid = await _lease(client)
+        zone = f"/v1/sessions/{sid}/devtools/"
+        page = fake_cell.pages[0].id
+        socket = f"{client.host}:{client.port}{zone}page/{page}"
+        redirect = await client.get(
+            f"{zone}inspector.html", params={"ws": socket, "token": TOKEN}, allow_redirects=False
+        )
+        assert redirect.status == 303
+        assert redirect.headers["Location"].endswith(f"{zone}inspector.html?ws={socket}")
+        assert f"Path={zone};" in redirect.headers["Set-Cookie"] + ";"
+
+        client.session.cookie_jar.update_cookies({"chrome_cell_token": TOKEN})
+        own = f"http://{client.host}:{client.port}"
+        assert (await client.get(f"{zone}inspector.html")).status != 401
+        async with client.ws_connect(f"{zone}page/{page}", origin=own) as ws:
+            await ws.send_str('{"id":3,"method":"Runtime.enable"}')
+            assert (await ws.receive(timeout=2)).json()["id"] == 3
+        with pytest.raises(WSServerHandshakeError) as foreign:
+            await client.ws_connect(f"{zone}page/{page}", origin="https://evil.example")
+        assert foreign.value.status == 401
+        # Outside the zones the cookie means nothing.
+        with pytest.raises(WSServerHandshakeError) as cdp:
+            await client.ws_connect(f"/v1/sessions/{sid}/cdp", origin=own)
+        assert cdp.value.status == 401
+        assert (await client.get("/v1/cells")).status == 401
+        assert (await client.get(f"/v1/sessions/{sid}/json/list")).status == 401

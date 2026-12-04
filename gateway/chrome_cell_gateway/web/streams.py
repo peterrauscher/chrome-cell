@@ -15,7 +15,13 @@ from ..cdp import (
     rewrite_discovery,
     upstream_ws_url,
 )
-from ..errors import CellNotFound, InvalidRequest, SessionNotFound, UpstreamUnavailable
+from ..errors import (
+    CellNotFound,
+    CellNotLeased,
+    InvalidRequest,
+    SessionNotFound,
+    UpstreamUnavailable,
+)
 from ..models import Cell
 from ..sessions import ReleaseReason, SessionSocket, SocketKind
 from . import parsing, reverse_proxy
@@ -131,7 +137,11 @@ async def desktop_slash(request: web.Request) -> web.StreamResponse:
 
 
 async def desktop(request: web.Request) -> web.StreamResponse:
-    """KasmVNC serves under SUBFOLDER=/desktop/<cell>/, so the path passes through as is."""
+    """KasmVNC serves under SUBFOLDER=/desktop/<cell>/, so the path passes through as is.
+
+    Only while the cell is leased: whatever a person does on the desktop then belongs to that
+    session and goes away with its release.
+    """
     gateway = _gateway(request)
     name = request.match_info["cell"]
     websocket = is_websocket(request)
@@ -140,6 +150,8 @@ async def desktop(request: web.Request) -> web.StreamResponse:
     cell = await gateway.store.fetch(name) if websocket else gateway.store.get(name)
     if cell is None:
         raise CellNotFound(f"no cell {name}")
+    if cell.session is None:
+        raise CellNotLeased(f"cell {name} has no session; acquire it to use its desktop")
     if not cell.vnc_address:
         raise UpstreamUnavailable(f"cell {name} has no address yet")
     base = gateway.base(request)

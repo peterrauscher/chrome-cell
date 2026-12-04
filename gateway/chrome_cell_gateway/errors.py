@@ -43,6 +43,13 @@ class CellBusy(GatewayError):
     code = "cell_busy"
 
 
+class CellNotLeased(GatewayError):
+    """The desktop belongs to a session; an idle cell must be acquired first."""
+
+    status = 409
+    code = "cell_not_leased"
+
+
 class UpstreamUnavailable(GatewayError):
     """The cell's CDP or desktop endpoint did not answer."""
 
