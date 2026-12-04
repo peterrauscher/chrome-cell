@@ -133,7 +133,7 @@ The gateway writes one JSON object per line to stdout, with `ts`, `level`, `logg
 
 Access log lines (`msg: "request"`) carry method, path, status and duration. Query strings are never logged, so `?token=` never reaches the log. `/healthz`, `/readyz` and `/metrics` requests log at DEBUG. Set `LOG_LEVEL` to change the level.
 
-The cell logs come from the base image's init and from its services. Lines from Chrome's supervisor start with `[svc-chrome]`, for example `ignoring CHROME_FLAGS entry <arg>` when a flag tries to set a switch the cell owns. At boot, `[init-chrome-cell-links] removed symlink <path>` reports a symlink under `/config` that the cell deleted before the base image's root-run init could follow it. In Kubernetes the cell container is named `chrome`:
+The cell logs come from the base image's init and from its services. Lines from Chrome's supervisor start with `[svc-chrome]`, for example `ignoring CHROME_FLAGS entry <arg>` when a flag tries to set a switch the cell owns, or a `CHROME_PROFILE_DIR` or `LAUNCH_URL` value it refuses (`...; retrying in 30 s`). At start, `[init-chrome-cell-harden] removed symlink <path>` reports a symlink at one of the paths root writes, which the cell removed first. `cannot remove symlink <path>, which root would follow; refusing to start` means the cell stays down. In Kubernetes the cell container is named `chrome`:
 
 ```bash
 kubectl -n chrome-cell logs agents-0 -c chrome
@@ -175,7 +175,7 @@ No idle cell matched within `wait`.
 
 1. `GET /v1/cells` shows each cell's state and `profile`. Check the `pool` you asked for exists and has idle cells. An unknown pool name also answers `no_capacity`. An acquire with neither `pool` nor `cell` never gets a persistent cell: if only persistent cells are idle, it waits and fails, and the error message says so.
 2. `kubectl -n chrome-cell get bpool` shows desired, ready, leased and idle counts. If `LEASED` equals `DESIRED` at `maxReplicas`, the pool is full. Raise `maxReplicas` or release sessions.
-3. If `DESIRED` is above `READY`, new cells are not starting. `kubectl -n chrome-cell describe bpool <pool>` shows a `Ready` condition with reason `CreateFailed`, `CellNameTaken` or `ProfileClaimTerminating` when the operator cannot create a cell, with the cause in its message. Otherwise look for Pending pods (`kubectl -n chrome-cell get pods`), which usually means the cluster lacks CPU or memory for the cell requests.
+3. If `DESIRED` is above `READY`, new cells are not starting. `kubectl -n chrome-cell describe bpool <pool>` shows a `Ready` condition with reason `CreateFailed`, `CellNameTaken`, `ProfileClaimTerminating` or `ProfileClaimLost` when the operator cannot create or start a cell, with the cause in its message. After the first rejected create in a pass, the operator stops creating and retries with backoff. Otherwise look for Pending pods (`kubectl -n chrome-cell get pods`), which usually means the cluster lacks CPU or memory for the cell requests.
 4. Look for sessions nobody uses: `GET /v1/sessions`, sorted by `createdAt`. A session with `ttlSeconds: 0` never expires.
 5. Autoscaled pools keep `minIdle` cells warm. A burst of more acquires than that waits for new cells to boot, so give `wait` a few seconds ([measured numbers](#measured-numbers)), or raise `minIdle`.
 
@@ -196,7 +196,7 @@ The desktop is served only for leased cells. Lease the cell first, for example w
 
 - REST and CDP need `Authorization: Bearer <token>` or `?token=<token>`. Cookies do not work for `/v1`.
 - An HTTP discovery URL with `?token=` fails at the WebSocket step, because returned URLs never contain the token. Send the header instead. See [connecting.md](connecting.md#authentication).
-- A desktop or DevTools page authenticates with a per-session ticket cookie. A desktop ticket stops working when its session ends or on another cell's desktop, and every ticket expires after 12 hours. Open the page again from the dashboard (or with `?token=`) to get a fresh one.
+- A desktop or DevTools page authenticates with a per-session ticket cookie. A desktop ticket stops working within about 2 seconds of its session ending, never works on another cell's desktop, and every ticket expires after 12 hours. Open the page again from the dashboard (or with `?token=`) to get a fresh one.
 - A desktop or DevTools WebSocket authenticated by the ticket must come from the gateway's own origin. Behind a proxy, set `PUBLIC_URL` to the URL users open. Otherwise the gateway computes its origin from forwarded headers, and a mismatch rejects the socket with 401.
 - After rotating the Secret, restart the gateway Deployment. It reads the token at startup. Rotating also invalidates every ticket, since their signing key comes from the token.
 
@@ -214,6 +214,7 @@ If the agent's connection closed with code 1013, it sent more than 10,000 messag
 
 - Shrinking waits `scaleDownDelaySeconds` after the target drops. `status.scaleDown` shows when the wait started and the size it will shrink to.
 - Leased cells are never removed. Find long-lived sessions with `GET /v1/sessions`.
+- A persistent pool shrinks only from its highest ordinal and stops at the first leased cell, even if lower cells are idle. It shrinks further once that session ends.
 - `minReplicas` and `minIdle` set a floor: the pool keeps `leased + minIdle` cells, at least `minReplicas`. Lowering `maxReplicas` applies at once, without the delay.
 - A cell whose lease annotation cannot be parsed counts as leased until the gateway's reaper clears it, within about 5 seconds. If it persists, check that a gateway is running.
 
@@ -243,7 +244,11 @@ In Kubernetes the cell NetworkPolicy allows DNS to `kube-dns` in `kube-system` a
 
 ### A cell is not created because its name is taken
 
-The pool's `Ready` condition shows reason `CellNameTaken`: a pod that is not one of the pool's cells has the name `<pool>-<ordinal>`. Delete that pod. The operator checks again every 30 seconds.
+The pool's `Ready` condition shows reason `CellNameTaken`. Either a pod that is not one of the pool's cells has the name `<pool>-<ordinal>`, and you delete that pod. Or a pod of the pool lost one of its cell labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`, `app.kubernetes.io/managed-by`), and you restore them or delete the pod. The operator checks again every 30 seconds.
+
+### A persistent cell stays Pending with `ProfileClaimLost`
+
+The cell's profile claim is in phase `Lost`: its PersistentVolume is gone. The operator reports it, records a Warning event, retries every 30 seconds, and deletes nothing. Restore the volume if you can. To start over with an empty profile instead, delete the claim and the cell's pod: the operator waits for the claim to go (`ProfileClaimTerminating`), then creates a new claim and pod, and the cell's logins are gone. The operator re-checks the claims of unready persistent cells on every pass, and recreates a claim that has disappeared.
 
 ### The gateway exits at startup
 
@@ -255,4 +260,6 @@ The replica that answered is stopping, for example during a rolling update. It d
 
 ### Requests answer 503 `not_ready` or `store_unavailable`
 
-`not_ready` means the gateway has not finished loading its cell list. It resolves within seconds of startup. `store_unavailable` means the Kubernetes API failed or kept conflicting, or that a release is taking longer than 10 seconds (it continues in the background). Check the gateway's logs and the API server's health.
+`not_ready` means the gateway has not learned its cells yet. Until it has, it answers every route except `/healthz` and `/readyz` with 503 `not_ready`, the dashboard and `/metrics` included, because it cannot yet tell which addresses belong to cells. In Kubernetes this resolves within seconds of startup, once the first pod list arrives. In static mode it lasts until every hostname in `CELLS` has resolved once, so a cell container that is stopped or misnamed keeps the whole gateway not ready. Check `docker compose ps` and the gateway's logs.
+
+`store_unavailable` means the Kubernetes API failed or kept conflicting, or that a release is taking longer than 10 seconds. In that last case a release is always still running in the background and will finish. Check the gateway's logs and the API server's health.

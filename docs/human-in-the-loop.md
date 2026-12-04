@@ -103,21 +103,23 @@ Never show the desktop or DevTools inside a page served from the gateway's own o
 
 Both load their own scripts and open their own WebSockets, which cannot carry a header. Open them with the token in the query string:
 
-- Desktop: `<desktopUrl>?token=<token>`.
+- Desktop: `<desktopUrl>?token=<token>`. The slashless form `/desktop/<cell>?token=<token>` works too and lands on `/desktop/<cell>/`.
 - DevTools: `<devtoolsFrontendUrl>&token=<token>` (`devtoolsFrontendUrl` from `GET /v1/sessions/{id}/json/list` already has a `?ws=` parameter).
 
 The gateway answers with a 303 redirect to the same URL without the token, and sets a ticket cookie, `chrome_cell_ticket`. The ticket is not the token. It is signed by the gateway, valid for 12 hours, and bound to one zone:
 
-- A desktop ticket has `Path=/desktop/<cell>/` and works only while the session it was issued for still holds that cell.
-- A DevTools ticket has `Path=/v1/sessions/<id>/devtools/` and works only for that session.
+- A desktop ticket has `Path=/desktop/<cell>/` and works only while the session it was issued for still holds that cell. The gateway confirms this against the source of truth at most every 2 seconds, so a ticket stops working within about 2 seconds of its session ending.
+- A DevTools ticket has `Path=/v1/sessions/<id>/devtools/` and works only for that session, with the same check.
 
 Other rules:
 
 - The cookie is `HttpOnly`. Over https it is `SameSite=None; Secure`, over plain http `SameSite=Lax`.
 - A WebSocket or non-GET request that carries only the ticket must have an `Origin` equal to the gateway's own origin. Behind a proxy, set `PUBLIC_URL` so the gateway knows that origin (see [kubernetes.md](kubernetes.md#ingress-or-a-load-balancer)).
 - Tickets are never accepted for `/v1` API calls.
-- The gateway strips `Set-Cookie` from everything a cell serves, so KasmVNC or DevTools settings that rely on cookies do not persist.
-- Without a token on the gateway there is no ticket and no auth.
+- No `Cookie` header is ever forwarded to a cell. The gateway strips `Set-Cookie` and `Service-Worker-Allowed` from everything a cell serves, and refuses service-worker script requests on these paths with 403. KasmVNC or DevTools settings that rely on cookies do not persist.
+- Without a token on the gateway there is no ticket and no auth. The gateway then trusts every request that reaches it, including requests that cell pages make from your browser to the API.
+
+Open each cell's desktop in its own browser profile or private window. Tickets are scoped by path, not by origin, so a page in one cell's desktop tab could send requests to another cell's desktop that the same browser holds a ticket for. [security.md](security.md#known-gaps) explains the details.
 
 ## DevTools through the gateway
 

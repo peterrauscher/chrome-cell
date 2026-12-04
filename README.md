@@ -171,6 +171,7 @@ The operator creates and deletes cell pods directly. Every delete it issues carr
 - The cell image is built on LinuxServer's KasmVNC base image, which is no longer rebuilt upstream (KasmVNC is frozen at 1.3.3). The image pins it by digest and applies Debian security updates itself.
 - Docker Compose (static mode) supports exactly one gateway. A release there restarts the browser inside the same container, so files outside the profile can carry over to the next session.
 - A page served from a private address (your LAN, an intranet) can reach the cell's own unauthenticated file-manager socket and read or change the browser user's files. The default Kubernetes egress policy blocks private addresses. Compose, and clusters where you allow LAN egress, do not.
+- One browser profile, one cell desktop. Desktop tickets are scoped by path, not origin, so a page in one cell's desktop tab can send requests to another cell's desktop if the same browser holds a ticket for it. Open each cell desktop in its own browser profile or private window ([details](docs/security.md#known-gaps)).
 - Autoscaling counts leased cells only. Acquires waiting for a cell do not make a pool grow beyond `leased + minIdle`.
 - The page view follows the newest tab only. Switching between existing tabs inside the desktop view does not move it.
 - The API is `v1alpha1`. Fields and routes can still change.

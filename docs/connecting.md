@@ -260,7 +260,7 @@ Errors are JSON: `{"error": {"code": "...", "message": "..."}}`. For a WebSocket
 | 409 `cell_busy` | The named `cell` stayed leased for the whole wait. |
 | 502 `upstream_unavailable` | The cell's browser did not answer, for example while it restarts. |
 | 503 `no_capacity` | No idle cell matched within `wait`. Retry after `Retry-After` seconds. |
-| 503 `not_ready` | The gateway has started but has not loaded its cell list yet. |
+| 503 `not_ready` | The gateway has not learned its cells yet. Until then every route except `/healthz` and `/readyz` answers this, the dashboard and `/metrics` included. With Compose that lasts until every cell hostname has resolved once. |
 | 503 `store_unavailable` | The Kubernetes API failed, or a release is still in progress (it continues in the background). |
 | 503 `shutting_down` | This gateway replica is stopping and did nothing with the request. Retry after `Retry-After` seconds: another replica serves you. See [Gateway restarts](#gateway-restarts). |
 

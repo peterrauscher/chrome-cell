@@ -6,7 +6,7 @@ Examples use `http://localhost:8080` and omit the auth header. Ids are shortened
 
 ## Authentication
 
-Requests whose socket peer is a cell's address are refused with 403 `forbidden` on every route except `/healthz`, with or without a token. The gateway checks the peer address only, never forwarded headers.
+Until the gateway has learned its cells, every route except `/healthz` and `/readyz` answers 503 `not_ready`, the dashboard and `/metrics` included. In Kubernetes mode that means the first pod list has arrived. In static mode every hostname in `CELLS` must also have resolved once. After that, requests whose socket peer is any of a cell's addresses (every pod IP, IPv4-mapped IPv6 included) are refused with 403 `forbidden` on every route except `/healthz`, with or without a token. The gateway checks the peer address only, never forwarded headers.
 
 With `GATEWAY_TOKEN` set, every route except `/`, `/static/*`, `/healthz`, `/readyz` and `/metrics` requires a credential:
 
@@ -19,9 +19,9 @@ With `GATEWAY_TOKEN` set, every route except `/`, `/static/*`, `/healthz`, `/rea
 A ticket is the cookie `chrome_cell_ticket`. It is never the token: it is signed with a key derived from the token (HMAC-SHA256), names one zone and one session, and expires after 12 hours. In the two ticket zones:
 
 - A `GET` or `HEAD` that is not a WebSocket upgrade and carries `?token=` is answered with `303 See Other` to the same URL without `token` (other query parameters, such as `ws=`, are kept), plus `Set-Cookie: chrome_cell_ticket=<ticket>; HttpOnly; Path=<zone>`. The zone is `/desktop/<cell>/` or `/v1/sessions/<id>/devtools/`, behind any `PUBLIC_URL` path prefix. Over https the cookie adds `Secure; SameSite=None`, over http `SameSite=Lax`. On a desktop with no session, no ticket is issued and the request gets the route's own answer (409 `cell_not_leased`).
-- A desktop ticket is valid only while the session it was issued for holds that cell. WebSockets check this against the source of truth. A DevTools ticket is valid only for its session id.
+- A desktop ticket is valid only while the session it was issued for holds that cell. A DevTools ticket is valid only for its session id. WebSockets check this against the source of truth on every upgrade. Ticket-authenticated HTTP checks it at most every 2 seconds per session, so a ticket stops working within about 2 seconds of its session ending, even on a replica whose view lags.
 - A WebSocket upgrade, or a method other than `GET`, `HEAD` and `OPTIONS`, authenticated by the ticket alone must carry an `Origin` header equal to the gateway's origin. Otherwise it gets 401.
-- Responses from the cell never carry `Set-Cookie`: the gateway strips it.
+- No `Cookie` header is forwarded to the cell. Responses from the cell never carry `Set-Cookie` or `Service-Worker-Allowed`: the gateway strips them. A request with `Service-Worker: script` gets 403 `forbidden` and never reaches the cell.
 
 A failed check answers 401 `unauthorized` with `WWW-Authenticate: Bearer`. Without a token there is no auth and no ticket. A token that is set but empty is a startup error.
 
@@ -72,7 +72,7 @@ A failed check answers 401 `unauthorized` with `WWW-Authenticate: Bearer`. Witho
 | `pool` | string | `default` in static mode. |
 | `state` | `"idle"`, `"leased"` or `"unready"` | See [concepts](../concepts.md#cell-states). |
 | `ready` | boolean | The browser answers its readiness check. |
-| `profile` | `"ephemeral"` or `"persistent"` | From the pod label `chrome-cell.peterrauscher.dev/profile`. `ephemeral` in static mode and when the label is missing. Any other label value counts as `persistent`. |
+| `profile` | `"ephemeral"` or `"persistent"` | `ephemeral` only if the pod label `chrome-cell.peterrauscher.dev/profile` says `ephemeral` and the pod mounts no PersistentVolumeClaim. Anything else, a missing label included, is `persistent`. Always `ephemeral` in static mode. |
 | `session` | Session or null | The session holding the cell. `null` while idle, unready, or when its lease annotation cannot be parsed. |
 
 ## Health and metrics
@@ -83,7 +83,7 @@ Always `200 {"ok": true}`. No auth.
 
 ### `GET /readyz`
 
-`200 {"ok": true}` once the cell store has completed its first sync, else `503 {"ok": false}`. Also `503 {"ok": false}` from the moment the gateway gets SIGTERM, so load balancers stop sending it traffic during its lame-duck period (see [Shutdown](#shutdown)). No auth.
+`200 {"ok": true}` once the gateway has learned its cells (static mode: every cell hostname has resolved once), else `503 {"ok": false}`. Also `503 {"ok": false}` from the moment the gateway gets SIGTERM, so load balancers stop sending it traffic during its lame-duck period (see [Shutdown](#shutdown)). No auth. Requests from a cell's address get 403 once the gateway knows its cells.
 
 ### `GET /metrics`
 
@@ -145,7 +145,7 @@ The gateway picks the lowest idle cell (by pool name, then natural order of name
 | 409 `cell_busy` | `cell` was not idle within `wait`. |
 | 413 `request_too_large` | Body over 1 MiB. |
 | 503 `no_capacity` | No matching idle cell within `wait`, including for a pool that has no cells. If the request named neither pool nor cell and idle persistent cells exist, the message adds that persistent pools must be requested by name. `Retry-After: 2`. |
-| 503 `not_ready` | The gateway has not synced its cell list yet. `Retry-After: 1`. |
+| 503 `not_ready` | The gateway has not learned its cells yet. `Retry-After: 1`. |
 | 503 `store_unavailable` | The Kubernetes API failed, or the lease write could not be confirmed. `Retry-After: 1`. |
 | 503 `shutting_down` | The replica is stopping, also for a request that was already waiting for a cell. No lease was written. `Retry-After: 1`. |
 
@@ -169,7 +169,7 @@ Release the session. Its sockets are closed on every replica and its cell is rec
 | --- | --- |
 | 204 | Released. |
 | 404 `session_not_found` | Already ended. |
-| 503 `store_unavailable` | The release did not finish within 10 seconds. It continues in the background until it succeeds or the lease is gone. |
+| 503 `store_unavailable` | The release did not finish within 10 seconds. A release is always running in the background when you get this, and it continues until it succeeds or the lease is gone. A malformed id answers 404 at once. |
 
 ### `POST /v1/sessions/{id}/keepalive`
 
@@ -215,7 +215,7 @@ Chrome's discovery JSON for the session's browser, each also with a trailing sla
 ### `/v1/sessions/{id}/devtools/{path}` (any method)
 
 - As a WebSocket: target-level CDP for one page, with the same pause rules and lease renewal as `/cdp`.
-- Over HTTP: Chrome's bundled DevTools frontend, served from the cell. This path is a ticket zone (see [Authentication](#authentication)). Open it in its own tab, never in an iframe of another page on the gateway's origin.
+- Over HTTP: Chrome's bundled DevTools frontend, served from the cell. This path is a ticket zone (see [Authentication](#authentication)). Open it in its own tab, never in an iframe of another page on the gateway's origin. Service-worker script requests get 403 `forbidden`.
 
 ### `GET /v1/connect`
 
@@ -247,7 +247,7 @@ The live view: a screencast of the session's page, plus control and input. See [
 
 ### `/desktop/{cell}/{path}` (any method)
 
-Reverse proxy, HTTP and WebSocket, to the cell's KasmVNC at `http://<cell>:3000/desktop/<cell>/<path>`. `/desktop/{cell}` without the trailing slash redirects (308) to `/desktop/{cell}/`. This path is a ticket zone. An HTTP response that sends nothing for 60 seconds, headers included, is cut off.
+Reverse proxy, HTTP and WebSocket, to the cell's KasmVNC at `http://<cell>:3000/desktop/<cell>/<path>`. This path is a ticket zone. `/desktop/{cell}` without the trailing slash belongs to the zone too: a `GET` with `?token=` answers 303 to `/desktop/{cell}/` with the ticket set, and other slashless requests get 308 to `/desktop/{cell}/`, query kept. Service-worker script requests get 403 `forbidden`. An HTTP response that sends nothing for 60 seconds, headers included, is cut off.
 
 | Status | Body |
 | --- | --- |
@@ -353,8 +353,8 @@ Every error body is:
 | 500 | `internal` | A bug. The gateway logs it. | |
 | 502 | `upstream_unavailable` | The cell's CDP or desktop endpoint did not answer | |
 | 503 | `no_capacity` | No matching idle cell within `wait` | `Retry-After: 2` |
-| 503 | `not_ready` | The cell store has not synced yet | `Retry-After: 1` |
-| 503 | `store_unavailable` | Kubernetes API failure, a write that kept conflicting, or a release still in progress | `Retry-After: 1` |
+| 503 | `not_ready` | The gateway has not learned its cells yet. Every route except `/healthz` and `/readyz` answers this until then. | `Retry-After: 1` |
+| 503 | `store_unavailable` | Kubernetes API failure, a write that kept conflicting, or a release still running after 10 seconds | `Retry-After: 1` |
 | 503 | `shutting_down` | This replica is stopping. Every request except `/healthz` gets this once shutdown began, waiting acquires included, and nothing was done. Retry on a new connection: another replica serves you. | `Retry-After: 1`, `Connection: close` |
 
 Other HTTP errors raised by the server framework use the code `http_error`.

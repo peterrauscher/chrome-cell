@@ -27,7 +27,7 @@ Chrome's own sandbox is off by default (`CHROME_SANDBOX=0`, Chrome runs with `--
 
 It cannot, with the default hardening:
 
-- Become root in the container. `sudo` is removed, the base image's account passwords are locked, and symlinks planted under `/config` are deleted at boot before any root-run init step could follow them. In Kubernetes, `allowPrivilegeEscalation: false` also blocks setuid binaries.
+- Become root in the container. `sudo` and `cron` are removed, the base image's account passwords are locked, and the root-run start-up steps no longer trust files the browser user can write (see [What still runs as root at start](#what-still-runs-as-root-at-start)). In Kubernetes, `allowPrivilegeEscalation: false` also blocks setuid binaries.
 - Reach other cells. In Kubernetes the NetworkPolicy admits traffic to cells only from gateway pods and pods labeled `chrome-cell.access/cdp: "true"`. With Compose each cell shares a network only with the gateway.
 - Use the gateway. Requests from a cell's address get 403, token or not.
 
@@ -63,9 +63,11 @@ The desktop (KasmVNC) and the DevTools frontend are pages that a cell serves, pr
 So the dashboard never renders cell-served content. **Open desktop** and **Open DevTools** open new tabs with `noopener`: the tab gets its own, empty session storage and no handle back to the dashboard. Those pages authenticate with a ticket cookie instead of the token:
 
 - `chrome_cell_ticket` is signed by the gateway (HMAC-SHA256, with a key derived from the token), bound to one zone, and valid for 12 hours.
-- A desktop ticket works only on `/desktop/<cell>/` and only while the session it was issued for holds that cell. A DevTools ticket works only on `/v1/sessions/<id>/devtools/` for that session.
-- A ticket is never accepted for `/v1` API calls, so a compromised desktop page cannot drive other sessions.
-- The gateway strips `Set-Cookie` from every response a cell serves, so cell content cannot plant or overwrite cookies on the gateway's origin.
+- A desktop ticket works only on `/desktop/<cell>/` and only while the session it was issued for holds that cell. A DevTools ticket works only on `/v1/sessions/<id>/devtools/` for that session. Ticket-authenticated requests are confirmed against the source of truth at most every 2 seconds, so a ticket stops working within about 2 seconds of its session ending.
+- A ticket is never accepted for `/v1` API calls, so a compromised desktop page cannot drive other sessions through the API.
+- No `Cookie` header ever reaches a cell. The gateway strips `Set-Cookie` and `Service-Worker-Allowed` from every response a cell serves, and refuses service-worker script requests on these paths with 403, so cell content cannot plant cookies or install a service worker on the gateway's origin.
+
+Path-scoped tickets still share one origin, which leaves one gap: see "One browser profile, one cell desktop" under [Known gaps](#known-gaps).
 
 Serving cell content from a separate origin would remove the shared origin altogether. It is on the [roadmap](../README.md#roadmap), not built.
 
@@ -75,11 +77,13 @@ Cell image:
 
 - Chrome and the CDP forwarder run as the unprivileged user `abc`. Profile preparation runs as that user, never as root.
 - `sudo` and `xterm` are purged, the desktop's right-click menu is empty, and the base image's known passwords (`abc`, `kasm-user`) are locked. The desktop has no terminal.
-- At boot, before the base image's init runs as root, every symlink under `/config` (outside the Chrome profile) is deleted, so a link planted on a persistent volume cannot redirect a root-run `chown` or copy. If that step fails, the cell does not start.
+- `cron` is purged. `/defaults`, which the base image hands to the browser user, is rebuilt from a root-owned copy in the image on every start, before any root-run init step reads it. nginx's TLS key pair lives in a root-only directory outside `/config`.
+- At start, 16 fixed paths under `/config` that root-run init steps write are checked without following links, and any symlink among them is removed. If one cannot be removed, the cell does not start. Everything else under `/config`, user data included, is left alone.
+- `CHROME_PROFILE_DIR` must be a dedicated directory below `/config` (the pattern is in `launch-chrome`, and `/config/ssl` and `/config/Downloads` are refused), since the ephemeral reset deletes it. A `LAUNCH_URL` that starts with `-` is refused, so it cannot pass a switch.
 - KasmVNC's raw WebSocket backend (6901) listens on loopback only. Its nginx front end on 3000 is the way in.
 - Chrome's DevTools listens on loopback 9222. A forwarder exposes it on 9223, and Chrome refuses DevTools WebSockets that carry an `Origin`.
 - A managed policy blocks pages on public origins from loopback and local addresses, and turns off the password manager, translation, address and card autofill, and the Privacy Sandbox prompt.
-- `CHROME_FLAGS` cannot set the switches the cell owns. Entries for `--user-data-dir`, `--remote-debugging-address`, `--remote-debugging-port`, `--remote-allow-origins` and `--no-sandbox` (and a bare `--`) are dropped with a log line.
+- `CHROME_FLAGS` cannot set the switches the cell owns. It is trimmed and split the way Chromium reads whitespace, then entries for `--user-data-dir`, `--remote-debugging-address`, `--remote-debugging-port`, `--remote-allow-origins` and `--no-sandbox` (and a bare `--`) are dropped with a log line.
 - The base image is pinned by digest. Google's signing key is accepted only with the expected fingerprint. The build applies Debian security updates.
 
 Cell pods in Kubernetes:
@@ -97,8 +101,9 @@ Gateway:
 - Its Role allows only get, list, watch, patch and delete on pods in its namespace.
 - A `GATEWAY_TOKEN` that is set but empty stops the gateway at startup, so a Secret that lost its value cannot silently turn auth off.
 - The token is compared in constant time. It is never forwarded to a cell, never set as a cookie, never included in a URL the gateway returns, and never logged (the access log drops query strings).
-- Requests from a cell's address are refused with 403, judged on the socket's peer address, never on forwarded headers.
-- Toward cells, the gateway rebuilds request headers. It never forwards `Authorization`, the ticket cookie, the token query parameter, `Referer`, or the client's `Origin` and `X-Forwarded-*` headers. Every response carries `Referrer-Policy: no-referrer`. `Set-Cookie` from cells is dropped.
+- Requests from any of a cell's addresses are refused with 403, judged on the socket's peer address, never on forwarded headers. Every pod IP counts, IPv4-mapped IPv6 included. Until the gateway knows every cell address, it answers every route except `/healthz` and `/readyz` with 503 `not_ready`.
+- A cell counts as ephemeral only if its pod is labeled `ephemeral` and mounts no PersistentVolumeClaim. Anything else is persistent and never handed to an unscoped acquire.
+- Toward cells, the gateway rebuilds request headers. It never forwards `Authorization`, any `Cookie`, the token query parameter, `Referer`, or the client's `Origin` and `X-Forwarded-*` headers. Every response carries `Referrer-Policy: no-referrer`. `Set-Cookie` and `Service-Worker-Allowed` from cells are dropped.
 - A WebSocket or unsafe request authenticated only by a ticket must carry an `Origin` equal to the gateway's own origin, so another site cannot use a visitor's cookie.
 - Inputs are bounded: request bodies to 1 MiB, `metadata` to 16 KiB, names to 253 characters, held agent traffic to 10,000 messages or 64 MiB per connection, every upstream handshake to 10 seconds, and every socket close to about 2 seconds.
 - Every client WebSocket is pinged every 30 seconds, so a dead client cannot keep a lease alive. An acquire whose client gives up while waiting leaves no lease behind.
@@ -107,6 +112,20 @@ Compose:
 
 - The gateway's port is published on 127.0.0.1 only. `GATEWAY_BIND` changes that.
 - Cells publish no ports, and each cell is on its own network that only the gateway joins.
+
+## What still runs as root at start
+
+The cell image is built on a base whose init steps run as root before anything drops to `abc`. Here is what root still does at each start, and which inputs it reads.
+
+- `init-chrome-cell-harden` (ours, first): copies the image's root-owned defaults over `/defaults`, checks 16 fixed `/config` paths and removes any symlink among them, and generates nginx's TLS pair under `/etc/chrome-cell/tls/` if it is missing.
+- `init-adduser`: reads `PUID` and `PGID`, and changes the owner of `/config` itself and `/defaults` itself (not their contents).
+- `init-envfile`: reads files named by `FILE__*` environment variables. `init-device-perms` and `init-video` read only `/dev`.
+- `init-nginx`: reads the rebuilt `/defaults/default.conf` and the environment (`CUSTOM_PORT`, `CUSTOM_HTTPS_PORT`, `SUBFOLDER`, `DISABLE_IPV6`, `PASSWORD`, `CUSTOM_USER`). It writes root-owned files under `/etc/nginx`, and an unused TLS pair under `/config/ssl` (symlink-checked) if none is there.
+- `init-kasmvnc-config`: copies image files to a few of the 16 checked paths under `/config` if they are missing, appends one fixed line to `~/.bashrc`, and creates `~/.XDG`. It reads `~/.local/bin/pversion` only to compare it, and discards the result. `LC_ALL`, `NO_DECOR` and `NO_FULL` edit root-owned `/etc/xdg/openbox/rc.xml`.
+- `init-mods*` and `init-custom-files`: act on `DOCKER_MODS`, `INSTALL_PACKAGES` and `/custom-cont-init.d`, which only whoever deploys the cell controls. `init-migrations` finds nothing to do.
+- Services that stay root: nginx's master, which reads only root-owned files, and the base's Docker service, which sleeps unless the container is privileged. Every other service drops to `abc` first.
+
+So the browser user can still influence root at start in two ways: the existence and type of those 16 paths, and the contents of `pversion`, which root only compares. A FIFO planted at one of the 16 paths might stall root's copy and hang that cell's start. This is untested, and it only affects the cell the browser user already controls.
 
 ## Knobs
 
@@ -127,7 +146,7 @@ So you trade the container's syscall filter for Chrome's. Which is safer depends
 
 ### Egress policy
 
-The shipped NetworkPolicy lets cells resolve names through `kube-dns` and connect to public addresses only. Private, loopback, link-local (including 169.254.169.254) and CGNAT ranges and IPv6 ULA are blocked. If your agents must browse sites on your LAN, open only that range in an overlay. That also exposes your nodes on that range to every page the cells load, and lets pages served from that range reach the cell's file-manager socket. [kubernetes.md](kubernetes.md#cell-egress) has the details and [`k8s/homelab/cells-lan-egress.yaml`](../k8s/homelab/cells-lan-egress.yaml) an example.
+The shipped NetworkPolicy lets cells resolve names through `kube-dns` and connect to public addresses only. Private, loopback, link-local (including 169.254.169.254) and CGNAT ranges and IPv6 ULA are blocked. These exceptions assume your cluster uses private ranges. If pod or Service CIDRs, node addresses or internal endpoints are public IPv4 or global IPv6, add them to the policy's `except` lists ([`k8s/homelab/cells-cluster-cidrs.yaml`](../k8s/homelab/cells-cluster-cidrs.yaml) is an example). Standard NetworkPolicy does not restrict traffic from a pod to its own node. If your agents must browse sites on your LAN, open only that range in an overlay. That also exposes your nodes on that range to every page the cells load, and lets pages served from that range reach the cell's file-manager socket. [kubernetes.md](kubernetes.md#cell-egress) has the details and [`k8s/homelab/cells-lan-egress.yaml`](../k8s/homelab/cells-lan-egress.yaml) an example.
 
 Compose applies no egress restriction.
 
@@ -140,7 +159,7 @@ Pods labeled `chrome-cell.access/cdp: "true"` in the `chrome-cell` namespace can
 - A page served from a private address can reach the base image's file-manager socket (kclient, port 6900 on every interface) and read, write or delete the browser user's files. Chrome's local-network policies do not cover private-to-loopback requests. Closing it needs an Origin check or authentication in front of kclient, which means forking base image files. The default Kubernetes egress policy keeps cells off private addresses. Compose, and clusters with LAN egress, are exposed.
 - nginx on 3000 and 3001 has no authentication. The NetworkPolicy, which admits only 9223 and 3000 from the gateway, is what protects it in Kubernetes.
 - The KasmVNC base image is no longer rebuilt upstream. KasmVNC is frozen at 1.3.3. The image applies Debian's updates, but KasmVNC itself gets no fixes.
-- Desktop and DevTools pages share the gateway's origin. Tickets limit what they can do, but a separate origin would be stronger.
+- **One browser profile, one cell desktop.** Every cell desktop and DevTools frontend is served from the gateway's own origin. A desktop ticket is scoped by path (`/desktop/<cell>/`), not by origin. So a page running in one cell's desktop, opened in your browser, can send requests to another cell's desktop path (`/desktop/<other>/…`). If the same browser also holds a ticket for that other desktop, the browser attaches it, and the request carries the gateway's own `Origin`, so the gateway cannot tell it apart from your own use of that desktop. `Referer` and fetch-metadata headers cannot separate the two tabs either. Until cell content is served from a separate origin per session (on the [roadmap](../README.md#roadmap)), open at most one cell desktop at a time per browser profile, for example a separate profile or a private window for each cell. Without `GATEWAY_TOKEN`, the gateway trusts every request that reaches it, including requests that cell pages make from your browser to the API. Run tokenless only where everything that can reach the gateway is trusted.
 - Chrome and Chromium versions follow the Debian and Google repositories at build time. Rebuilding the same commit can produce a different browser.
 - There is one gateway-wide token. Embedding the live view in another app puts that token in the browser of everyone who loads it.
 - The dashboard sends no `X-Frame-Options` or `frame-ancestors` header, so other sites can frame it.
@@ -150,3 +169,5 @@ Pods labeled `chrome-cell.access/cdp: "true"` in the `chrome-cell` namespace can
 - A client that disconnects after its `POST /v1/sessions` response has left the gateway leaves a session nobody knows about. It lives until its TTL runs out, and forever with `ttlSeconds: 0`.
 - If a lease write's outcome is unknown and the API server commits it more than about 42 seconds later, the orphaned lease stays until its TTL runs out (forever with TTL 0). This needs an API server that commits a write half a minute after the client gave up.
 - Between a release and the old pod's exit, other gateway replicas' sockets can still reach the old browser for a few seconds. No session owns that browser any more and it is never leased again.
+- An eviction of an idle cell that the API server has already admitted can race a lease written in the same instant. The window is the eviction handler's own time between reading the pod and deleting it. If it hits, that session loses its cell.
+- The egress policy's exceptions cover private ranges only. A cluster with public IPv4 or global IPv6 pod or Service CIDRs must add them ([Egress policy](#egress-policy)). NetworkPolicy does not restrict traffic from a pod to its own node.

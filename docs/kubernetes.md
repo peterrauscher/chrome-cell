@@ -115,7 +115,9 @@ spec:
 
 Each cell gets a PersistentVolumeClaim `config-<pool>-<ordinal>` (here `config-profiles-0` to `config-profiles-2`), mounted at `/config`. The operator creates a claim if it is missing and never deletes one. Deleting and recreating a pool with the same name reuses its claims. If you delete a claim while its cell is down, the cell waits until the claim is gone, then gets a new, empty one. Meanwhile the pool's `Ready` condition shows reason `ProfileClaimTerminating`.
 
-The operator labels each cell `chrome-cell.peterrauscher.dev/profile: persistent` (or `ephemeral`). An acquire that names neither a pool nor a cell never gets a persistent cell. Agents must ask for this pool (`"pool": "profiles"`) or a cell in it.
+The operator labels each cell `chrome-cell.peterrauscher.dev/profile: persistent` (or `ephemeral`). An acquire that names neither a pool nor a cell never gets a persistent cell. Agents must ask for this pool (`"pool": "profiles"`) or a cell in it. The gateway checks the pod itself too: a cell that mounts a PersistentVolumeClaim, or has no `ephemeral` label, counts as persistent.
+
+The operator re-checks the claims of persistent cells that are not ready on every pass. A missing claim is recreated. A claim in phase `Lost` (its volume is gone) is reported as `Ready` reason `ProfileClaimLost` with a Warning event, and nothing is deleted ([operations.md](operations.md#a-persistent-cell-stays-pending-with-profileclaimlost)).
 
 `profile` is immutable: you cannot add, remove or change it on an existing pool. Create a new pool instead.
 
@@ -138,8 +140,10 @@ agents   3         3       1        2      5m
 
 The operator creates and deletes cell pods itself. It never uses a StatefulSet or Deployment for them.
 
-- Growing is immediate. Missing cells are created at the lowest free ordinals. In a persistent pool, an ordinal whose old pod is still terminating waits for it, so a persistent cell always comes back under its own name and volume. An ephemeral pool does not wait: its replacement takes the next free ordinal.
-- Shrinking waits until the target has stayed below the current size for `scaleDownDelaySeconds` (default 60), then shrinks to the highest target seen in that window. Lowering `maxReplicas` takes effect at once. The operator removes unready cells before idle ones, cells on an outdated template before current ones, and higher ordinals first.
+- Growing is immediate. Missing cells are created at the lowest free ordinals, planned from a fresh list of the pool's pods read from the API server, so a stale cache cannot create a cell twice. In a persistent pool, an ordinal whose old pod is still terminating waits for it, so a persistent cell always comes back under its own name and volume. An ephemeral pool does not wait: its replacement takes the next free ordinal.
+- Shrinking waits until the target has stayed below the current size for `scaleDownDelaySeconds` (default 60), then shrinks to the highest target seen in that window. Lowering `maxReplicas` takes effect at once.
+- An ephemeral pool removes any unleased cell: unready cells before idle ones, cells on an outdated template before current ones, and higher ordinals first.
+- A persistent pool keeps its cells at ordinals `0..N-1`, because a cell's ordinal is its profile's identity. When it shrinks, it removes cells from the highest ordinal down, whatever their readiness or template, and stops at the first leased one without ever removing a lower cell instead. The pool stays larger until that session ends, because the release deletes the pod and the operator does not recreate an ordinal above the desired size.
 - Leased cells are never removed. If only leased cells are above the target, the pool stays larger until their sessions end.
 - Every delete is conditional on the pod's `uid` and `resourceVersion` as the operator saw them, with no lease. If a gateway leases the cell in between, the lease write changes the `resourceVersion`, the delete fails, and the cell survives. The operator then plans again.
 - Pods that reach phase `Failed` or `Succeeded` are deleted and recreated, unless leased. The gateway releases a leased one.
@@ -165,6 +169,7 @@ The gateway labels a pod `chrome-cell.peterrauscher.dev/leased: "true"` in the s
 - `kubectl drain` evicts idle cells at once. The operator recreates them on other nodes.
 - It keeps retrying leased cells until their sessions end. A released cell's replacement is scheduled on another node, because the drained node is cordoned. Use `--timeout` if you cannot wait.
 - A leased cell that is not Ready can still be evicted (`unhealthyPodEvictionPolicy: AlwaysAllow`), so a dead browser cannot hold up a drain.
+- An eviction of an idle cell that the API server has already admitted can race a lease written in the same instant. The window is the eviction handler's own time between reading the pod and deleting it. If it hits, that session loses its cell.
 - A session with `ttlSeconds: 0` that nobody releases blocks a drain of its node indefinitely.
 - A persistent cell on node-local storage (such as local-path) cannot move. Its replacement stays Pending until the node is uncordoned.
 
@@ -178,7 +183,7 @@ The operator never deletes or replaces a leased cell, and the gateway does so on
 
 - The liveness probe restarts the container of a browser that stopped answering for about a minute. The pod and the lease remain, but the browser starts over.
 - Deleting the BrowserPool garbage-collects all its cells, leased ones included.
-- A leased cell that is not Ready can be evicted.
+- A leased cell that is not Ready can be evicted. So can an idle cell whose eviction the API server admitted in the same instant that a gateway leased it (see [Node drains](#node-drains)).
 - Involuntary disruptions: a node failure, the kernel's OOM killer, a pod evicted by the kubelet under node pressure. The gateway's reaper releases a lease on a pod that stopped for good.
 
 Profile claims survive all of these.
@@ -264,9 +269,11 @@ The NetworkPolicy lets pods labeled `chrome-cell.access/cdp: "true"` in namespac
 
 ## Cell egress
 
-Cells load pages from anywhere, so the shipped NetworkPolicy keeps them away from your cluster and network. A cell may resolve names through `kube-dns` in `kube-system` and connect to any public address. It cannot reach private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), CGNAT (100.64.0.0/10), loopback, link-local (including cloud metadata at 169.254.169.254) or IPv6 ULA and link-local. That rules out the gateway, the Kubernetes API, other pods and services, and your LAN.
+Cells load pages from anywhere, so the shipped NetworkPolicy keeps them away from your cluster and network. A cell may resolve names through `kube-dns` in `kube-system` and connect to any public address. It cannot reach private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), CGNAT (100.64.0.0/10), loopback, link-local (including cloud metadata at 169.254.169.254) or IPv6 ULA and link-local. In a cluster whose networks use those ranges, that rules out the gateway, the Kubernetes API, other pods and services, and your LAN.
 
-The gateway also refuses every request whose source address is a cell's pod IP, with 403 `forbidden` (only `/healthz` stays open). That holds even if you open egress to the gateway.
+The gateway also refuses every request whose source address is any of a cell pod's addresses, with 403 `forbidden` (only `/healthz` stays open). That holds even if you open egress to the gateway.
+
+The exceptions assume your cluster's networks are private. If your pod or Service CIDRs, node addresses or internal endpoints lie outside those ranges (public IPv4, global IPv6), add them to the policy's `except` lists. [`k8s/homelab/cells-cluster-cidrs.yaml`](../k8s/homelab/cells-cluster-cidrs.yaml) is an example patch, commented out in the homelab overlay. Standard NetworkPolicy also does not restrict traffic from a pod to its own node.
 
 - If your cluster DNS is not labeled `k8s-app: kube-dns` in `kube-system`, or you run NodeLocal DNSCache on a link-local address, add an egress rule for it. Without one, cells cannot resolve names.
 - To let cells browse sites on your LAN, add an egress rule for that range in an overlay, as narrow as you can. It also exposes the nodes on that range to every page a cell loads, including any NodePort, and lets pages served from that range reach the cell's own file-manager socket ([security.md](security.md#known-gaps)). [`k8s/homelab/cells-lan-egress.yaml`](../k8s/homelab/cells-lan-egress.yaml) is an example JSON patch.

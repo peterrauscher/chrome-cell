@@ -38,6 +38,7 @@ Fixed values, not configurable:
 | Time a closing WebSocket gets before its connection is cut | about 2 s |
 | HTTP proxy to a cell (desktop, DevTools files) with no data | 60 s, then cut |
 | Ticket cookie lifetime | 12 h |
+| Ticket ownership check (shared per session) | at most every 2 s |
 
 The gateway image runs as uid and gid 10001, exposes 8080, and works with a read-only root filesystem. Its entry point is `python -m chrome_cell_gateway`.
 
@@ -47,13 +48,13 @@ The gateway image runs as uid and gid 10001, exposes 8080, and works with a read
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `CHROME_PROFILE_DIR` | `/config/chrome` | Chrome's `--user-data-dir`. Reserved in BrowserPools. |
+| `CHROME_PROFILE_DIR` | `/config/chrome` | Chrome's `--user-data-dir`. Must be a dedicated directory below `/config`: absolute, no `.` or `..`, no trailing slash, every component starting with a letter or digit followed by letters, digits, `.`, `_` or `-`, and not under `/config/ssl` or `/config/Downloads`. A bad value is logged and retried every 30 seconds, and Chrome does not start. Reserved in BrowserPools. |
 | `CHROME_EPHEMERAL_PROFILE` | `0` | `1` deletes the profile directory and `~/Downloads` before every Chrome start. Reserved in BrowserPools (the operator sets it from `spec.cell.profile`). |
 | `CDP_PORT` | `9222` | Chrome's DevTools port, on loopback. Reserved in BrowserPools. |
 | `CDP_PROXY_PORT` | `9223` | Port the forwarder exposes CDP on. Reserved in BrowserPools. |
-| `LAUNCH_URL` | `about:blank` | Page Chrome opens on start. |
+| `LAUNCH_URL` | `about:blank` | Page Chrome opens on start. Surrounding whitespace is trimmed, and empty means `about:blank`. A value starting with `-` is refused (logged, retried every 30 seconds), because Chrome would read it as a switch. |
 | `CHROME_SANDBOX` | `0` | `1` turns Chrome's sandbox on. Needs seccomp `Unconfined` (Docker: `--security-opt seccomp=unconfined`) and unprivileged user namespaces on the host. Reserved in BrowserPools (use `chromeSandbox`). |
-| `CHROME_FLAGS` | empty | Extra Chrome flags, split on any whitespace including newlines. No quoting, no glob expansion. Entries for switches the cell owns (`--user-data-dir`, `--remote-debugging-address`, `--remote-debugging-port`, `--remote-allow-origins`, `--no-sandbox`, with one or two leading dashes) and a bare `--` are dropped, each with a log line. |
+| `CHROME_FLAGS` | empty | Extra Chrome flags, split on any whitespace Chromium trims (space, tab, newline, `\v`, `\f`, `\r`). No quoting, no glob expansion. Entries for switches the cell owns (`--user-data-dir`, `--remote-debugging-address`, `--remote-debugging-port`, `--remote-allow-origins`, `--no-sandbox`, with one or two leading dashes) and a bare `--` are dropped, each with a log line. |
 | `TITLE` | `chrome-cell` | Title of the KasmVNC page. |
 | `S6_KILL_GRACETIME` | `500` | Milliseconds the supervisor waits for leftover processes on stop. |
 
@@ -72,7 +73,7 @@ Chrome starts with `--no-first-run`, `--no-default-browser-check`, `--disable-se
 
 On amd64 the image installs Google Chrome (158 when this was written). On arm64 it installs Debian's Chromium (156). Debian's wrapper script adds its own switches on arm64, among them `--disable-pings`, `--enable-remote-extensions`, and `--disable-dev-shm-usage` when `/dev/shm` has less than 3.8 GB free. It also reorders arguments, which is why the cell drops `CHROME_FLAGS` entries for its own switches instead of relying on order.
 
-At boot, before the base image's init steps run as root, the cell deletes every symlink under `/config` except inside the Chrome profile, and logs each one.
+On every start, before the base image's init steps run as root, the cell rebuilds `/defaults` from a root-owned copy in the image. It then checks 16 fixed paths under `/config` that those steps write, removes any symlink among them, and logs each one. Nothing else under `/config` is touched. [security.md](../security.md#what-still-runs-as-root-at-start) lists what still runs as root.
 
 ### Environment the operator sets on cells
 
@@ -125,7 +126,7 @@ On cell pods:
 | `app.kubernetes.io/instance` | pool name | operator | The cell's pool. |
 | `app.kubernetes.io/managed-by` | `chrome-cell-operator` | operator | The operator's own objects. |
 | `chrome-cell.peterrauscher.dev/template-hash` | 16 hex characters | operator | Template the pod was created from. Private to the operator. |
-| `chrome-cell.peterrauscher.dev/profile` | `persistent` or `ephemeral` | operator | Whether the cell keeps its profile across sessions. The gateway gives persistent cells only to acquires that name their pool or cell. Not part of the template hash. |
+| `chrome-cell.peterrauscher.dev/profile` | `persistent` or `ephemeral` | operator | Whether the cell keeps its profile across sessions. The gateway treats a cell as ephemeral only if this label says `ephemeral` and the pod mounts no PersistentVolumeClaim. A missing or unknown label counts as persistent. The gateway gives persistent cells only to acquires that name their pool or cell. Not part of the template hash. |
 | `chrome-cell.peterrauscher.dev/leased` (label) | `"true"` | gateway | Written with the lease, never removed. Selects leased cells for the PodDisruptionBudget. |
 | `chrome-cell.peterrauscher.dev/lease` (annotation) | lease JSON | gateway | The session. Present means leased. |
 

@@ -87,23 +87,24 @@ Sockets are registered under the cell's owner, the pair (pod uid, session id). W
 
 ## Cells are untrusted
 
-Chrome runs without its own sandbox by default, so the gateway assumes any cell may be under a web page's control. Three rules follow:
+Chrome runs without its own sandbox by default, so the gateway assumes any cell may be under a web page's control. Four rules follow:
 
-- A request whose socket peer is a cell's address gets 403, on every route except `/healthz`. The gateway knows cell addresses from the pods (Kubernetes) or by resolving `CELLS` (static mode), and never trusts forwarded headers for this.
-- Pages a cell serves (the KasmVNC desktop, Chrome's DevTools frontend) are proxied on the gateway's origin, so they must never see the gateway token. The dashboard opens them in `noopener` tabs instead of iframes, and the browser authenticates there with a ticket: an HMAC-signed cookie bound to one session and one zone, valid for 12 hours, that the gateway checks against the session that holds the cell. Every replica derives the signing key from the token, so tickets need no shared state.
-- `Set-Cookie` from a cell is dropped, so a cell cannot plant cookies on the gateway's origin.
-
-Persistent cells are treated as someone's data: an acquire that names neither a pool nor a cell only considers cells labeled `profile: ephemeral`.
+- A request whose socket peer is any of a cell's addresses gets 403, on every route except `/healthz`. The gateway knows cell addresses from the pods (every pod IP) or by resolving `CELLS` (static mode), and never trusts forwarded headers for this. Until it knows them all, it serves nothing but `/healthz` and `/readyz` (503 `not_ready` elsewhere).
+- Pages a cell serves (the KasmVNC desktop, Chrome's DevTools frontend) are proxied on the gateway's origin, so they must never see the gateway token. The dashboard opens them in `noopener` tabs instead of iframes, and the browser authenticates there with a ticket: an HMAC-signed cookie bound to one session and one zone, valid for 12 hours, that the gateway checks against the session that holds the cell, confirmed with the source of truth at most every 2 seconds. Every replica derives the signing key from the token, so tickets need no shared state.
+- No `Cookie` header reaches a cell. `Set-Cookie` and `Service-Worker-Allowed` from a cell are dropped, and service-worker script requests are refused, so a cell cannot plant cookies or install a service worker on the gateway's origin. Tickets are scoped by path, so the origin is still shared ([known gap](security.md#known-gaps)).
+- Persistent cells are treated as someone's data: an acquire that names neither a pool nor a cell only considers cells that are labeled `profile: ephemeral` and mount no PersistentVolumeClaim.
 
 ## Direct pod management and conditional deletes
 
 The operator creates and deletes cell pods itself. Every delete it issues (scale-down, rollout, cleanup of finished pods) carries the `uid` and `resourceVersion` of a pod it observed with no lease. A gateway that leases the cell in the meantime changes the `resourceVersion`, the delete fails with 409, and the operator requeues and plans again. That conditional delete is the operator's whole compare-and-swap. No other controller acts on its decisions later.
 
-Planning is a pure function, `planPool`, of the pool, its pods, the current template hash and the time. It decides the desired size, the ordinals to create and the conditional deletes. The controller only executes the plan. Tests cover the plan directly.
+Planning is a pure function, `planPool`, of the pool, its pods, the current template hash and the time. It decides the desired size, the ordinals to create and the conditional deletes. The controller only executes the plan. Tests cover the plan directly. When a plan contains creates, the controller lists the pool's pods again straight from the API server and plans from that list, so a stale cache cannot create a cell twice. The create loop stops at the first create the API server rejects.
 
 The plan also depends on the pool's own status: the desired size and the scale-down window live there, so they survive an operator restart. Before it issues any delete, the controller writes the pool's status with an optimistic lock, even if nothing changed. A plan made from a stale cached copy of the pool, or by a second operator that still believes it leads, then fails that write, and its deletes are skipped.
 
 New cells take the lowest free ordinals. In a persistent pool, an ordinal whose old pod is still terminating stays reserved until the pod is gone, so a released persistent cell comes back under its own name and its own volume, never under a new ordinal with a new empty profile. An ephemeral cell has nothing to re-attach, so its replacement takes the next free ordinal without waiting, which also keeps a pod stuck terminating on a dead node from holding the pool one cell short.
+
+Shrinking differs by profile. An ephemeral pool removes any unleased cell, unready and outdated ones first. A persistent pool keeps its cells at ordinals `0..N-1`, because a cell's ordinal is its profile's identity. It removes cells from the highest ordinal down and stops at the first leased one, so it can stay larger than its target until that session ends.
 
 ## The template hash and rollouts
 
@@ -135,7 +136,7 @@ The review found that the drain annotation protected only the pod it was written
 - After an ephemeral release, the StatefulSet could recreate the ordinal under the old replica count. The replacement had no drain annotation, so a gateway could lease it before the shrink removed it.
 - Restoring demand cleared drains. During a leader handover, one reconcile could authorize a shrink while another cleared the drain, and a gateway could lease the pod before the resize landed.
 - The StatefulSet controller's own pod deletes carry no `resourceVersion` precondition, so no annotation could make them conditional.
-- A StatefulSet can only remove its highest ordinals, so an idle cell in the middle of the pool could never be removed while a higher one was leased.
+- A StatefulSet can only remove its highest ordinals, so an idle cell in the middle of an ephemeral pool could never be removed while a higher one was leased. (Persistent pools now shrink from the top on purpose, to keep ordinals tied to their profiles.)
 
 Managing pods directly removes the second controller. The operator's decision and its delete are the same API call, conditional on the state it decided from.
 
@@ -148,3 +149,7 @@ The first gateway could end a session without deleting the pod: it closed the br
 - A reset that failed half way still made the cell available, with the previous session's pages open.
 
 Deleting the pod fixes all three at once. The pod's death cuts every connection, a new browser has nothing from the old one, and there is no partial reset to get wrong. Static mode, which has no pod to delete, restarts the browser process and fences the cell inside the single gateway that owns it.
+
+## How this was reviewed
+
+The design and code went through independent model reviews by a second model family: three full rounds, plus one interim round. The reviews removed the two designs above. Later rounds hardened what replaced them, for example proving a cell's profile from its pod, failing closed until the gateway knows every cell address, keeping root at cell start away from files the browser user can write, and keeping persistent ordinals contiguous. Some gaps were left open on purpose, each with a stated limit or workaround. [security.md](security.md#known-gaps) lists them.
