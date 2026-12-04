@@ -153,13 +153,19 @@ func (r *BrowserPoolReconciler) createCells(
 		}
 		lostRace = lostRace || (!res.created && res.problem == nil)
 	}
-	for _, cell := range p.ClaimChecks {
-		claimProblem, err := r.ensureProfileClaim(ctx, pool, cell)
+	for _, pod := range p.ClaimChecks {
+		claimProblem, err := r.ensureProfileClaim(ctx, pool, pod.Name)
 		if err != nil {
 			return nil, false, nil, errors.Join(createErr, err)
 		}
 		if problem == nil {
 			problem = claimProblem
+		}
+		if claimProblem != nil && claimProblem.Reason == chromecellv1alpha1.ReasonProfileClaimTerminating &&
+			!plannedDelete(p, pod) {
+			// The claim waits for this pod and the pod for the claim; the
+			// conditional delete breaks the tie unless a lease arrived.
+			p.Delete = append(p.Delete, deletion{Pod: pod, Reason: deleteClaimHolder})
 		}
 	}
 	return problem, lostRace, createErr, nil
@@ -214,8 +220,8 @@ func (r *BrowserPoolReconciler) createCell(
 }
 
 // ensureProfileClaim reuses the cell's claim as it is, or creates it. A claim
-// being deleted cannot be mounted and would leave the cell Pending forever, so
-// the cell waits until it is gone and gets a new one.
+// being deleted cannot be mounted: a new cell waits until it is gone and gets
+// a new one, and createCells releases an unready cell already holding it.
 func (r *BrowserPoolReconciler) ensureProfileClaim(
 	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, cell string,
 ) (*cellProblem, error) {
@@ -231,11 +237,13 @@ func (r *BrowserPoolReconciler) ensureProfileClaim(
 		}, nil
 	case err == nil && existing.Status.Phase == corev1.ClaimLost:
 		// The claim's volume is gone. Deleting the claim would discard the
-		// record of the profile, so that is left to an administrator.
+		// record of the profile, so that is left to an administrator. Once
+		// they delete it, the cell holding it is released (see createCells).
 		return &cellProblem{
 			Reason: chromecellv1alpha1.ReasonProfileClaimLost,
-			Message: fmt.Sprintf("Profile claim %s of cell %s is Lost: its volume no longer exists; "+
-				"delete the claim to give the cell a new, empty profile", claim.Name, cell),
+			Message: fmt.Sprintf("Profile claim %s of cell %s is Lost: its volume no longer exists. "+
+				"Delete the claim to start the cell over with a new, empty profile: the operator then deletes "+
+				"the unready cell holding it and creates both again", claim.Name, cell),
 		}, nil
 	case err == nil:
 		return nil, nil
@@ -286,6 +294,17 @@ func hasLabels(have, want map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// plannedDelete reports whether the plan already deletes pod (the same
+// observed object, so the same preconditions).
+func plannedDelete(p *poolPlan, pod *corev1.Pod) bool {
+	for _, d := range p.Delete {
+		if d.Pod == pod {
+			return true
+		}
+	}
+	return false
 }
 
 // plan lists the pool's cells through reader and plans this pass.
@@ -349,6 +368,9 @@ func (r *BrowserPoolReconciler) recordDeletion(pool *chromecellv1alpha1.BrowserP
 	case deleteRollout:
 		r.Recorder.Eventf(pool, d.Pod, corev1.EventTypeNormal, "ReplacingCell", "Delete",
 			"Deleted outdated cell %s; it is recreated from the current template", d.Pod.Name)
+	case deleteClaimHolder:
+		r.Recorder.Eventf(pool, d.Pod, corev1.EventTypeNormal, "RecreatingCell", "Delete",
+			"Deleted unready cell %s so its profile claim can finish deleting; both are recreated", d.Pod.Name)
 	}
 }
 

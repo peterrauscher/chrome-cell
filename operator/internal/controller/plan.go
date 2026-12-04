@@ -22,6 +22,10 @@ const (
 	// deleteRollout removes an outdated cell so it is recreated from the
 	// current template.
 	deleteRollout
+	// deleteClaimHolder removes an unleased, unready cell whose profile claim
+	// is being deleted. Claim protection keeps the claim until no pod uses
+	// it, so without this the cell and its claim would wait on each other.
+	deleteClaimHolder
 )
 
 // deletion is a conditional delete of a pod observed without a lease. The
@@ -52,7 +56,7 @@ type poolPlan struct {
 	Delete []deletion
 	// ClaimChecks lists the unleased, not-ready cells of a persistent pool
 	// whose profile claim the shell re-checks.
-	ClaimChecks []string
+	ClaimChecks []*corev1.Pod
 	Rollout     rolloutStatus
 }
 
@@ -99,7 +103,7 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 		if persistent && !isLeased(pod) && !isReady(pod) {
 			// Its claim may be missing or lost; a cell Pending on it would
 			// otherwise wait forever.
-			p.ClaimChecks = append(p.ClaimChecks, pod.Name)
+			p.ClaimChecks = append(p.ClaimChecks, pod)
 		}
 	}
 

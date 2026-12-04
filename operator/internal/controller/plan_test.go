@@ -123,11 +123,18 @@ func summarize(p poolPlan) summary {
 	for _, d := range p.Delete {
 		deletes = append(deletes, reasonNames[d.Reason]+":"+d.Pod.Name)
 	}
+	var claimChecks []string
+	if len(p.ClaimChecks) > 0 {
+		claimChecks = make([]string, 0, len(p.ClaimChecks))
+	}
+	for _, pod := range p.ClaimChecks {
+		claimChecks = append(claimChecks, pod.Name)
+	}
 	return summary{
 		Target: p.Target, Desired: p.Desired, Create: p.Create, Delete: deletes,
 		ScaleDown: p.ScaleDown, RequeueAfter: p.RequeueAfter,
 		Outdated: p.Rollout.Outdated, Replacing: p.Rollout.Replacing, WaitingFor: p.Rollout.WaitingFor,
-		ClaimChecks: p.ClaimChecks,
+		ClaimChecks: claimChecks,
 	}
 }
 

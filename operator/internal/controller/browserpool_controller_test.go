@@ -422,6 +422,34 @@ var _ = Describe("BrowserPool controller", func() {
 			Expect(listCells(pool.Name)).To(ConsistOf(HaveField("Name", "dup-1")))
 		})
 
+		It("releases an unready cell whose claim is being deleted, then recreates both", func() {
+			pool := createPool("held", chromecellv1alpha1.BrowserPoolSpec{
+				Cell: chromecellv1alpha1.CellSpec{Profile: &chromecellv1alpha1.ProfileSpec{}},
+			})
+			reconcilePool(pool)
+			claim := &corev1.PersistentVolumeClaim{}
+			get(claim, "config-held-0")
+			first := claim.UID
+			// Stands in for claim protection, which holds the claim while a pod uses it.
+			claim.Finalizers = append(claim.Finalizers, "test/in-use")
+			Expect(k8sClient.Update(ctx, claim)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, claim)).To(Succeed())
+
+			reconcilePool(pool)
+			Expect(listCells(pool.Name)).To(BeEmpty())
+			ready := meta.FindStatusCondition(pool.Status.Conditions, chromecellv1alpha1.ConditionReady)
+			Expect(ready.Reason).To(Equal(chromecellv1alpha1.ReasonProfileClaimTerminating))
+
+			// With no pod left, claim protection lets the claim go.
+			get(claim, "config-held-0")
+			claim.Finalizers = nil
+			Expect(k8sClient.Update(ctx, claim)).To(Succeed())
+			reconcilePool(pool)
+			Expect(listCells(pool.Name)).To(HaveLen(1))
+			get(claim, "config-held-0")
+			Expect(claim.UID).NotTo(Equal(first))
+		})
+
 		It("recreates a missing claim of a pending persistent cell and reports a Lost one", func() {
 			pool := createPool("pending", chromecellv1alpha1.BrowserPoolSpec{
 				Cell: chromecellv1alpha1.CellSpec{Profile: &chromecellv1alpha1.ProfileSpec{}},
