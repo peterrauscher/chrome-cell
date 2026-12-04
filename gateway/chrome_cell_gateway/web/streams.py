@@ -129,9 +129,12 @@ async def cast(request: web.Request) -> web.StreamResponse:
     if not is_websocket(request):
         raise InvalidRequest("cast is a WebSocket endpoint")
     base = gateway.base(request)
-    ws = gateway.track(web.WebSocketResponse(heartbeat=30))
     return await gateway.casts.serve(
-        request, ws, request.match_info["id"], lambda cell: session_json(cell, base)
+        request,
+        web.WebSocketResponse(heartbeat=30),
+        request.match_info["id"],
+        lambda cell: session_json(cell, base),
+        gateway.accept,
     )
 
 
@@ -174,15 +177,14 @@ async def desktop(request: web.Request) -> web.StreamResponse:
     headers["Origin"] = base.origin
     upstream = await reverse_proxy.connect_websocket(request, gateway.http, url, headers)
     try:
-        client = gateway.track(
-            web.WebSocketResponse(
-                protocols=(upstream.protocol,) if upstream.protocol else (),
-                max_msg_size=0,
-                heartbeat=30,
-                decode_text=False,
-            )
+        client = web.WebSocketResponse(
+            protocols=(upstream.protocol,) if upstream.protocol else (),
+            max_msg_size=0,
+            heartbeat=30,
+            decode_text=False,
         )
-        await client.prepare(request)
+        if not await gateway.accept(request, client):
+            return client
         relay = reverse_proxy.WebSocketRelay(client, upstream)
         await _serve(gateway, relay, cell, client, kind=SocketKind.DESKTOP)
         return client
@@ -198,10 +200,9 @@ async def _proxy_cdp(
         raise InvalidRequest("CDP endpoints are WebSockets")
     upstream = await connect_ws(gateway.http, upstream_url, raw_text=True)
     try:
-        agent = gateway.track(
-            web.WebSocketResponse(max_msg_size=0, heartbeat=30, decode_text=False)
-        )
-        await agent.prepare(request)
+        agent = web.WebSocketResponse(max_msg_size=0, heartbeat=30, decode_text=False)
+        if not await gateway.accept(request, agent):
+            return agent
         limits = gateway.pause_limits
         proxy = CdpProxy(agent, upstream, PauseBuffer(limits.max_frames, limits.max_bytes))
         gateway.metrics.cdp_connections.inc()

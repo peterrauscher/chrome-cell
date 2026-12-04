@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,9 @@ from .hub import CastHub, CastViewer, SessionRenderer
 from .input import InvalidInput
 
 log = logging.getLogger(__name__)
+
+# Upgrades a client socket; False when it was closed at once because the gateway is stopping.
+Upgrade = Callable[[web.Request, web.WebSocketResponse], Awaitable[bool]]
 
 
 @dataclass
@@ -41,6 +45,7 @@ class CastService:
         ws: web.WebSocketResponse,
         session_id: str,
         render: SessionRenderer,
+        accept: Upgrade,
     ) -> web.WebSocketResponse:
         """Upgrade `ws` and serve it until it closes.
 
@@ -50,7 +55,8 @@ class CastService:
         # Joined before the upgrade, so the hub cannot close as viewer-less meanwhile.
         hub = await self._join(session_id, viewer)
         try:
-            await ws.prepare(request)
+            if not await accept(request, ws):
+                return ws
             if hub.closed:
                 await close_within(ws, message=b"session ended")
                 return ws

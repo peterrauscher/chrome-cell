@@ -76,6 +76,14 @@ class NotReady(GatewayError):
     headers = MappingProxyType({"Retry-After": "1"})
 
 
+class ShuttingDown(GatewayError):
+    """This replica is going away; another one serves the retry."""
+
+    status = 503
+    code = "shutting_down"
+    headers = MappingProxyType({"Retry-After": "1", "Connection": "close"})
+
+
 class StoreUnavailable(GatewayError):
     """The Kubernetes API failed, or kept rejecting a write with conflicts."""
 

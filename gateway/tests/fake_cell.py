@@ -64,6 +64,10 @@ class FakeCell:
         # Open: a closed browser comes back at once. Clear it to keep the browser down.
         self.restart_gate = asyncio.Event()
         self.restart_gate.set()
+        # Clear it to hold DevTools WebSocket handshakes, as a paused cell does.
+        self.handshake_gate = asyncio.Event()
+        self.handshake_gate.set()
+        self.handshakes_held = 0
         self.desktop_requests: list[web.Request] = []
         self._sessions = itertools.count(1)
         self._sockets: set[web.WebSocketResponse] = set()
@@ -150,6 +154,9 @@ class FakeCell:
             return web.Response(status=500, text="Host header is specified and is not an IP")
         if "Origin" in request.headers:
             return web.Response(status=403, text="Rejected an incoming WebSocket connection")
+        if not self.handshake_gate.is_set():
+            self.handshakes_held += 1
+            await self.handshake_gate.wait()
         ws = web.WebSocketResponse(max_msg_size=0)
         await ws.prepare(request)
         conn = Connection(request.path)

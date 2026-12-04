@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import ssl
 from collections.abc import AsyncIterator, Callable
@@ -12,10 +11,9 @@ import aiohttp
 from aiohttp import web
 
 from .cast import CastService
-from .closing import close_within
 from .config import Settings
 from .metrics import Metrics
-from .sessions import CLOSE_GOING_AWAY, SessionService
+from .sessions import SessionService
 from .store import (
     CellStore,
     KubeApi,
@@ -131,15 +129,7 @@ def create_app(
             await http.close()
 
     async def close_websockets(app: web.Application) -> None:
-        # Runs before aiohttp waits for handlers, so open sockets do not stall shutdown.
-        gateway = app[GATEWAY]
-        await asyncio.gather(
-            *(
-                close_within(ws, code=CLOSE_GOING_AWAY, message=b"gateway shutting down")
-                for ws in list(gateway.websockets)
-            ),
-            return_exceptions=True,
-        )
+        await app[GATEWAY].shut_down()
 
     app.cleanup_ctx.append(lifecycle)
     app.on_shutdown.append(close_websockets)

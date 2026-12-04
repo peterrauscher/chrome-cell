@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import weakref
 from dataclasses import dataclass, field
 
@@ -9,9 +10,11 @@ import aiohttp
 from aiohttp import web
 
 from ..cast import CastService
+from ..closing import close_within
 from ..config import Settings
+from ..errors import ShuttingDown
 from ..metrics import Metrics
-from ..sessions import SessionService
+from ..sessions import CLOSE_GOING_AWAY, SessionService
 from ..store import CellStore
 from .views import PublicBase
 
@@ -34,14 +37,42 @@ class Gateway:
     sessions: SessionService
     casts: CastService
     websockets: weakref.WeakSet[web.WebSocketResponse] = field(default_factory=weakref.WeakSet)
+    shutting_down: bool = False
 
     def base(self, request: web.Request) -> PublicBase:
         return PublicBase.for_request(request, self.settings.public_url)
 
-    def track(self, ws: web.WebSocketResponse) -> web.WebSocketResponse:
-        """Register a client WebSocket so shutdown can close it."""
+    async def accept(self, request: web.Request, ws: web.WebSocketResponse) -> bool:
+        """Upgrade a client WebSocket, the one way every handler does it.
+
+        A handler may spend seconds before upgrading (authoritative read, upstream connect),
+        so shutdown can begin meanwhile. Before the upgrade that raises ShuttingDown; during
+        it, the socket is closed with 1001 at once and this returns False. Otherwise the socket
+        is registered, and `shut_down` closes it.
+        """
+        if self.shutting_down:
+            raise ShuttingDown("the gateway is shutting down")
+        await ws.prepare(request)
+        if self.shutting_down:
+            # shut_down has already closed every registered socket and cannot see this one.
+            await close_within(ws, code=CLOSE_GOING_AWAY, message=_GOING_AWAY)
+            return False
+        # No await between the check and the registration: shut_down sees it or we saw it.
         self.websockets.add(ws)
-        return ws
+        return True
+
+    async def shut_down(self) -> None:
+        """Refuse new sockets and close every open one. Runs before aiohttp waits for handlers,
+        so open sockets do not stall shutdown."""
+        self.shutting_down = True
+        await asyncio.gather(
+            *(
+                close_within(ws, code=CLOSE_GOING_AWAY, message=_GOING_AWAY)
+                for ws in list(self.websockets)
+            ),
+            return_exceptions=True,
+        )
 
 
+_GOING_AWAY = b"gateway shutting down"
 GATEWAY = web.AppKey("gateway", Gateway)
