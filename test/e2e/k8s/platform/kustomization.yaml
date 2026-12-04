@@ -1,0 +1,10 @@
+# The platform under test: the local k3d platform plus the gateway token Secret, so every
+# e2e request exercises auth. test/e2e/k8s.sh reads the token back from the cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: chrome-cell
+
+resources:
+- ../../../../hack/k3d/platform
+- gateway-token.yaml

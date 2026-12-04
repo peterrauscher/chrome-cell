@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "chrome-cell": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@0.0.86", "--cdp-endpoint", "http://localhost:8080"],
+      "env": {
+        "PLAYWRIGHT_MCP_CDP_HEADERS": "Authorization: Bearer change-me"
+      }
+    }
+  }
+}

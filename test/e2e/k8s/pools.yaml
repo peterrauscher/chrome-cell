@@ -1,0 +1,59 @@
+# Pools the k8s scenarios run against. Small requests keep five or six cells within a few GB.
+# `basic` sorts first, so acquires without a pool (the root /json/version form) land there.
+
+# Fixed and ephemeral: the shared scenarios' pool. Every release recycles the cell.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: basic
+  namespace: chrome-cell
+spec:
+  replicas: 2
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:dev
+    resources:
+      requests:
+        cpu: 100m
+        memory: 384Mi
+      limits:
+        memory: 2Gi
+---
+# Autoscaled: one warm idle cell, up to three, shrinking 5 s after demand drops.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: elastic
+  namespace: chrome-cell
+spec:
+  autoscaling:
+    minReplicas: 0
+    maxReplicas: 3
+    minIdle: 1
+    scaleDownDelaySeconds: 5
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:dev
+    resources:
+      requests:
+        cpu: 100m
+        memory: 384Mi
+      limits:
+        memory: 2Gi
+---
+# Persistent: one cell whose profile lives on a volume and survives sessions.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: persistent
+  namespace: chrome-cell
+spec:
+  replicas: 1
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:dev
+    resources:
+      requests:
+        cpu: 100m
+        memory: 384Mi
+      limits:
+        memory: 2Gi
+    profile:
+      size: 1Gi

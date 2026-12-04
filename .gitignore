@@ -3,6 +3,15 @@
 .env
 .env.*
 !.env.example
-/config/
-/data/
-*.tar
+
+# e2e run artifacts and local tool state (k3d kubeconfigs)
+/artifacts/
+/.cache/
+
+# Python and Node dependencies
+.venv/
+__pycache__/
+node_modules/
+
+# Scratch output of the Playwright MCP example
+.playwright-mcp/

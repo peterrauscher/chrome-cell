@@ -1,0 +1,17 @@
+{
+  "name": "chrome-cell-examples",
+  "private": true,
+  "type": "module",
+  "description": "Node clients for chrome-cell: Playwright, Puppeteer and Playwright MCP through the gateway.",
+  "scripts": {
+    "playwright": "node playwright.mjs",
+    "puppeteer": "node puppeteer.mjs",
+    "mcp": "node mcp-check.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@playwright/mcp": "0.0.86",
+    "playwright-core": "^1.65.2",
+    "puppeteer-core": "^26.0.0"
+  }
+}
