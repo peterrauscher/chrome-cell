@@ -96,12 +96,14 @@ type CellSpec struct {
 	// Env adds environment variables to the cell container (LAUNCH_URL, TZ,
 	// CHROME_FLAGS, ...). An entry replaces an operator default of the same name
 	// (PUID, PGID). Names the platform owns are rejected: the operator sets them,
-	// or the gateway, probes, Service and NetworkPolicy depend on their fixed
-	// values. A valueFrom entry names exactly one source and no literal value.
+	// the gateway, probes, Service and NetworkPolicy depend on their fixed
+	// values, or (PASSWORD, CUSTOM_USER) they turn on basic auth in the desktop,
+	// which the gateway's proxy cannot answer. A valueFrom entry names exactly
+	// one source and no literal value.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=100
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX', 'CHROME_EPHEMERAL_PROFILE', 'CHROME_PROFILE_DIR', 'CDP_PORT', 'CDP_PROXY_PORT', 'CUSTOM_PORT', 'CUSTOM_HTTPS_PORT']))",message="POD_NAME, SUBFOLDER, CHROME_SANDBOX, CHROME_EPHEMERAL_PROFILE, CHROME_PROFILE_DIR, CDP_PORT, CDP_PROXY_PORT, CUSTOM_PORT and CUSTOM_HTTPS_PORT are owned by the platform; use chromeSandbox and profile instead"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX', 'CHROME_EPHEMERAL_PROFILE', 'CHROME_PROFILE_DIR', 'CDP_PORT', 'CDP_PROXY_PORT', 'CUSTOM_PORT', 'CUSTOM_HTTPS_PORT', 'PASSWORD', 'CUSTOM_USER']))",message="POD_NAME, SUBFOLDER, CHROME_SANDBOX, CHROME_EPHEMERAL_PROFILE, CHROME_PROFILE_DIR, CDP_PORT, CDP_PROXY_PORT, CUSTOM_PORT, CUSTOM_HTTPS_PORT, PASSWORD and CUSTOM_USER are owned by the platform; use chromeSandbox and profile instead"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || ((!has(e.value) || e.value == '') && [has(e.valueFrom.fieldRef), has(e.valueFrom.resourceFieldRef), has(e.valueFrom.configMapKeyRef), has(e.valueFrom.secretKeyRef), has(e.valueFrom.fileKeyRef)].exists_one(s, s)))",message="a valueFrom entry needs exactly one source and no value"
 	// +optional
 	Env []corev1.EnvVar `json:"env,omitempty"`
@@ -124,8 +126,10 @@ type CellSpec struct {
 	// Profile gives every cell a PersistentVolumeClaim config-<cell> at /config.
 	// The claim outlives the cell and the pool, so a cell recreated after a
 	// session (or a pool recreated under the same name) gets its profile back.
-	// The operator never deletes these claims. Unset, /config is an emptyDir
-	// and the profile is wiped before every browser start. Immutable.
+	// The operator never deletes these claims; deleting the namespace does
+	// (kubectl delete -k config/default deletes namespace chrome-cell). Unset,
+	// /config is an emptyDir and the profile is wiped before every browser
+	// start. Immutable.
 	// +optional
 	Profile *ProfileSpec `json:"profile,omitempty"`
 
@@ -221,6 +225,15 @@ type PendingScaleDown struct {
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="name must be a DNS-1035 label of at most 52 characters: it names the headless Service, the cells and their profile claims"
 
 // BrowserPool is a pool of browser cells that sessions lease through the gateway.
+//
+// The operator never deletes or replaces a leased cell. A leased cell can
+// still go away in four deliberate cases: a liveness-probe restart of a hung
+// browser's container; deleting the BrowserPool, which garbage-collects all
+// of its cells through owner references, leased ones included; an eviction
+// of a leased cell that is not Ready (the PodDisruptionBudget allows unhealthy
+// evictions); and involuntary disruptions such as a node failure. The
+// profile claims of a persistent pool survive all of these, including the
+// deletion of the pool.
 type BrowserPool struct {
 	metav1.TypeMeta `json:",inline"`
 

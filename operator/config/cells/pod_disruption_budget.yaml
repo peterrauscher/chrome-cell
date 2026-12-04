@@ -1,8 +1,20 @@
-# Refuses voluntary evictions (node drains, autoscaler scale-downs) of cells
-# a session holds. The gateway labels a cell leased=true in the same patch that
-# writes the lease and never removes the label: the release deletes the pod.
-# Unhealthy leased cells may still be evicted, so a drain cannot hang on a
-# browser that is dead anyway.
+# Refuses voluntary evictions (node drains, cluster-autoscaler scale-downs)
+# of cells a session holds. The gateway labels a cell leased=true in the same
+# patch that writes the lease and never removes the label: the release deletes
+# the pod.
+#
+# Why minAvailable with an unreachable integer, not maxUnavailable: 0. With
+# maxUnavailable (or a percentage), the disruption controller takes the
+# expected pod count from the pods' controller through its scale subresource,
+# here BrowserPool .spec.replicas. An autoscaled pool ignores that field (it
+# defaults to 1), so a pool with six leased cells would allow five evictions.
+# An integer minAvailable skips that lookup: desired healthy = minAvailable,
+# and allowed disruptions = healthy - desired, clamped to 0. No pool reaches
+# this number, so a Ready leased cell can never be evicted. See
+# getExpectedPodCount in kubernetes/pkg/controller/disruption/disruption.go.
+#
+# A leased cell that is not Ready may still be evicted (AlwaysAllow), so a
+# drain cannot hang on a browser that is dead anyway.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -10,7 +22,7 @@ metadata:
   labels:
     app.kubernetes.io/name: chrome-cell
 spec:
-  maxUnavailable: 0
+  minAvailable: 1000000
   selector:
     matchLabels:
       app.kubernetes.io/name: chrome-cell

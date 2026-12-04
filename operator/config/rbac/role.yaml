@@ -11,6 +11,7 @@ rules:
   - persistentvolumeclaims
   verbs:
   - create
+  - get
 - apiGroups:
   - ""
   resources:

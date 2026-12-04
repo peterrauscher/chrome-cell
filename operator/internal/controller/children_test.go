@@ -8,6 +8,11 @@ import (
 	chromecellv1alpha1 "github.com/peterrauscher/chrome-cell/operator/api/v1alpha1"
 )
 
+// goldenHash pins the rendering of the pool below. Every change to how cells
+// are rendered changes it and rolls every idle cell of every pool once the
+// new operator runs. Update it only for a rendering change you mean to ship.
+const goldenHash = "4e815d7b11e70d0c"
+
 // A template hash that drifts without a spec change would roll every cell.
 func TestCellTemplateHash(t *testing.T) {
 	pool := func(image string) *chromecellv1alpha1.BrowserPool {
@@ -38,13 +43,10 @@ func TestCellTemplateHash(t *testing.T) {
 		return hash
 	}
 
-	first := hashOf(pool("img:1"))
-	for range 20 {
-		if got := hashOf(pool("img:1")); got != first {
-			t.Fatalf("hash not deterministic: %s then %s", first, got)
-		}
+	if got := hashOf(pool("img:1")); got != goldenHash {
+		t.Fatalf("cell rendering changed: hash %s, golden %s", got, goldenHash)
 	}
-	if hashOf(pool("img:2")) == first {
+	if hashOf(pool("img:2")) == goldenHash {
 		t.Fatal("hash ignores the image")
 	}
 }

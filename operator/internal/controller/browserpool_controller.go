@@ -2,12 +2,16 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -26,13 +30,19 @@ const (
 	// event that caused the loss may be filtered out or may already be in the
 	// cache, so the retry is explicit.
 	raceRetry = time.Second
+	// blockedRetry re-checks a cell blocked by something the operator does not
+	// watch: a foreign pod holding its name, or a profile claim being deleted.
+	blockedRetry = 30 * time.Second
 )
 
 // BrowserPoolReconciler performs the plan from planPool. All decisions live in
 // planPool and poolStatus; this type only reads state and performs writes.
 type BrowserPoolReconciler struct {
 	client.Client
-	Recorder events.EventRecorder
+	// APIReader reads objects the cache does not hold: profile claims, and a
+	// pod that holds a cell's name without being one of the pool's cells.
+	APIReader client.Reader
+	Recorder  events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=chrome-cell.peterrauscher.dev,namespace=chrome-cell,resources=browserpools,verbs=get;list;watch
@@ -40,11 +50,11 @@ type BrowserPoolReconciler struct {
 // +kubebuilder:rbac:groups=chrome-cell.peterrauscher.dev,namespace=chrome-cell,resources=browserpools/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",namespace=chrome-cell,resources=services,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",namespace=chrome-cell,resources=pods,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups="",namespace=chrome-cell,resources=persistentvolumeclaims,verbs=create
+// +kubebuilder:rbac:groups="",namespace=chrome-cell,resources=persistentvolumeclaims,verbs=get;create
 // +kubebuilder:rbac:groups=events.k8s.io,namespace=chrome-cell,resources=events,verbs=create;patch
 
-// Reconcile converges one pool: it observes the cell pods, plans, applies the
-// Service, creates and conditionally deletes cells, then reports status.
+// Reconcile converges one pool: it observes the cells, plans, applies the
+// Service, creates missing cells, records status, then issues the deletes.
 func (r *BrowserPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var pool chromecellv1alpha1.BrowserPool
 	if err := r.Get(ctx, req.NamespacedName, &pool); err != nil {
@@ -69,67 +79,152 @@ func (r *BrowserPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, fmt.Errorf("apply service: %w", err)
 	}
 
+	// A cell that cannot be created does not stop the pass: the remaining
+	// cells, the deletes and status still go through.
 	lostRace := false
+	var problem *cellProblem
+	var createErr error
 	for _, ordinal := range plan.Create {
-		created, err := r.createCell(ctx, &pool, &template, hash, ordinal)
+		res, err := r.createCell(ctx, &pool, &template, hash, ordinal)
 		if err != nil {
-			return ctrl.Result{}, err
+			createErr = errors.Join(createErr, err)
+			res.problem = &cellProblem{Reason: chromecellv1alpha1.ReasonCreateFailed, Message: err.Error()}
 		}
-		lostRace = lostRace || !created
-	}
-	for _, d := range plan.Delete {
-		deleted, err := r.deleteCell(ctx, d.Pod)
-		if err != nil {
-			return ctrl.Result{}, err
+		if problem == nil {
+			problem = res.problem
 		}
-		if deleted {
-			r.recordDeletion(&pool, d)
-		}
-		lostRace = lostRace || !deleted
+		lostRace = lostRace || (!res.created && res.problem == nil)
 	}
 
+	// Status goes first, under an optimistic lock, and is written whenever a
+	// delete follows. A plan made from a stale cached pool (an old desired
+	// size or scale-down window) or by a second leader then conflicts here,
+	// and its deletes are skipped.
 	previousDesired := pool.Status.DesiredReplicas
-	patched, err := r.updateStatus(ctx, &pool, poolStatus(&pool, &plan))
+	previousReady := meta.FindStatusCondition(pool.Status.Conditions, chromecellv1alpha1.ConditionReady)
+	previousReadyMessage := ""
+	if previousReady != nil {
+		previousReadyMessage = previousReady.Message
+	}
+	patched, err := r.updateStatus(ctx, &pool, poolStatus(&pool, &plan, problem), len(plan.Delete) > 0)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(createErr, err)
 	}
 	if patched {
+		for _, d := range plan.Delete {
+			deleted, err := r.deleteCell(ctx, d.Pod)
+			if err != nil {
+				return ctrl.Result{}, errors.Join(createErr, err)
+			}
+			if deleted {
+				r.recordDeletion(&pool, d)
+			}
+			lostRace = lostRace || !deleted
+		}
 		r.recordScale(&pool, previousDesired, plan.Desired)
+		if problem != nil && problem.Message != previousReadyMessage {
+			r.Recorder.Eventf(&pool, nil, corev1.EventTypeWarning, problem.Reason, "Create", "%s", problem.Message)
+		}
 	} else {
 		lostRace = true
 	}
 
+	if createErr != nil {
+		// Back off through the controller's rate limiter.
+		return ctrl.Result{}, createErr
+	}
 	result := ctrl.Result{RequeueAfter: plan.RequeueAfter}
-	if lostRace && (result.RequeueAfter == 0 || result.RequeueAfter > raceRetry) {
-		result.RequeueAfter = raceRetry
+	retry := time.Duration(0)
+	switch {
+	case lostRace:
+		retry = raceRetry
+	case problem != nil:
+		retry = blockedRetry
+	}
+	if retry > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > retry) {
+		result.RequeueAfter = retry
 	}
 	return result, nil
 }
 
-// createCell creates the cell's profile claim if the pool has profiles, then
-// the pod. It reports false when the pod already exists, which means the cache
-// was stale; the retry re-plans from fresh state.
+// createResult is the outcome of one cell create that returned no error.
+type createResult struct {
+	created bool
+	// problem is set when the cell cannot be created until something the
+	// operator does not control changes.
+	problem *cellProblem
+}
+
+// createCell makes sure a persistent cell's profile claim exists, then
+// creates the pod. A result with neither created nor problem set means the
+// cache was stale; the retry re-plans from fresh state.
 func (r *BrowserPoolReconciler) createCell(
 	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, template *corev1.PodSpec, hash string, ordinal int32,
-) (bool, error) {
+) (createResult, error) {
 	pod := cellPod(pool, template, hash, ordinal)
 	if pool.Spec.Cell.Profile != nil {
-		// Create if absent: an existing claim is this cell's profile and is
-		// reused as it is.
-		err := r.Create(ctx, profileClaim(pool, pod.Name))
-		if err != nil && !apierrors.IsAlreadyExists(err) {
-			return false, fmt.Errorf("create profile claim for %s: %w", pod.Name, err)
+		problem, err := r.ensureProfileClaim(ctx, pool, pod.Name)
+		if err != nil || problem != nil {
+			return createResult{problem: problem}, err
 		}
 	}
 	err := r.Create(ctx, pod)
 	if apierrors.IsAlreadyExists(err) {
-		logf.FromContext(ctx).V(1).Info("Cell already exists, re-planning", "pod", pod.Name)
-		return false, nil
+		return r.nameTaken(ctx, pool, pod.Name)
 	}
 	if err != nil {
-		return false, fmt.Errorf("create cell %s: %w", pod.Name, err)
+		return createResult{}, fmt.Errorf("create cell %s: %w", pod.Name, err)
 	}
-	return true, nil
+	return createResult{created: true}, nil
+}
+
+// ensureProfileClaim reuses the cell's claim as it is, or creates it. A claim
+// being deleted cannot be mounted and would leave the cell Pending forever, so
+// the cell waits until it is gone and gets a new one.
+func (r *BrowserPoolReconciler) ensureProfileClaim(
+	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, cell string,
+) (*cellProblem, error) {
+	claim := profileClaim(pool, cell)
+	var existing corev1.PersistentVolumeClaim
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(claim), &existing)
+	switch {
+	case err == nil && existing.DeletionTimestamp != nil:
+		return &cellProblem{
+			Reason: chromecellv1alpha1.ReasonProfileClaimTerminating,
+			Message: fmt.Sprintf("Cell %s waits for its profile claim %s to finish deleting; it then gets a new, empty one",
+				cell, claim.Name),
+		}, nil
+	case err == nil:
+		return nil, nil
+	case !apierrors.IsNotFound(err):
+		return nil, fmt.Errorf("get profile claim %s: %w", claim.Name, err)
+	}
+	if err := r.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
+		return nil, fmt.Errorf("create profile claim %s: %w", claim.Name, err)
+	}
+	return nil, nil
+}
+
+// nameTaken explains a create that found the name taken. The pod is either
+// this pool's cell missing from a stale cache (re-plan), or a pod the operator
+// does not manage, which the cache never shows.
+func (r *BrowserPoolReconciler) nameTaken(
+	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, name string,
+) (createResult, error) {
+	var pod corev1.Pod
+	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: pool.Namespace, Name: name}, &pod)
+	if apierrors.IsNotFound(err) || (err == nil && metav1.IsControlledBy(&pod, pool)) {
+		logf.FromContext(ctx).V(1).Info("Cell changed since observed, re-planning", "pod", name)
+		return createResult{}, nil
+	}
+	if err != nil {
+		return createResult{}, fmt.Errorf("get pod %s: %w", name, err)
+	}
+	return createResult{problem: &cellProblem{
+		Reason: chromecellv1alpha1.ReasonCellNameTaken,
+		Message: fmt.Sprintf("Pod %s holds the name of a cell of this pool but is not one of its cells; "+
+			"delete it so the cell can be created", name),
+	}}, nil
 }
 
 // deleteCell deletes a pod only if it is exactly the object the plan saw
@@ -148,12 +243,14 @@ func (r *BrowserPoolReconciler) deleteCell(ctx context.Context, pod *corev1.Pod)
 	return true, nil
 }
 
-// updateStatus patches status when it changed. It reports false when the
-// pool changed since it was read.
+// updateStatus patches status under an optimistic lock when it changed, or
+// always when fence is set: an unchanged status then still proves the pool
+// was read at its latest version. It reports false when the pool changed
+// since it was read.
 func (r *BrowserPoolReconciler) updateStatus(
-	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, status chromecellv1alpha1.BrowserPoolStatus,
+	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, status chromecellv1alpha1.BrowserPoolStatus, fence bool,
 ) (bool, error) {
-	if equality.Semantic.DeepEqual(pool.Status, status) {
+	if !fence && equality.Semantic.DeepEqual(pool.Status, status) {
 		return true, nil
 	}
 	original := pool.DeepCopy()
@@ -182,7 +279,12 @@ func (r *BrowserPoolReconciler) recordDeletion(pool *chromecellv1alpha1.BrowserP
 	}
 }
 
+// recordScale reports a change of a fixed pool's size, which follows a user's
+// edit. An autoscaled pool resizes with every lease; status carries that.
 func (r *BrowserPoolReconciler) recordScale(pool *chromecellv1alpha1.BrowserPool, from, to int32) {
+	if pool.Spec.Autoscaling != nil {
+		return
+	}
 	switch {
 	case to > from:
 		r.Recorder.Eventf(pool, nil, corev1.EventTypeNormal, "ScaledUp", "Scale",

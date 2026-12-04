@@ -187,9 +187,11 @@ func cellContainerSpec(cell *chromecellv1alpha1.CellSpec) corev1.Container {
 		// The startup probe polls every second so a recycled cell is leasable
 		// as soon as Chrome answers, and allows three minutes to boot.
 		StartupProbe: cdpProbe(1, 1, 180),
-		// Readiness drops a cell from the idle set within about 4s of CDP
-		// going away.
-		ReadinessProbe: cdpProbe(2, 1, 2),
+		// Readiness tolerates a browser busy for a few seconds: an unready
+		// leased cell becomes evictable (the PDB lets unhealthy pods go), so
+		// it must not flap under load. A dead CDP endpoint drops the cell from
+		// the idle set within about 9s.
+		ReadinessProbe: cdpProbe(3, 3, 3),
 		// Liveness restarts a hung browser after about a minute.
 		LivenessProbe: cdpProbe(10, 5, 6),
 		VolumeMounts: []corev1.VolumeMount{

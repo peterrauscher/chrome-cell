@@ -98,16 +98,19 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 	var waiting string
 	switch {
 	case live < p.Desired:
-		// Fill the lowest ordinals that are not live. An ordinal whose old
-		// pod is still terminating waits for it, so a persistent cell gets its
-		// own profile back instead of a new ordinal taking its place.
+		// Fill the lowest ordinals that are not live. In a persistent pool an
+		// ordinal whose old pod is still terminating waits for it: its profile
+		// claim is bound to that ordinal. An ephemeral cell has nothing to
+		// re-attach, so it takes the next free ordinal instead of waiting
+		// (also for a pod stuck terminating on a dead node).
+		persistent := pool.Spec.Cell.Profile != nil
 		need := p.Desired - live
 		for ordinal := int32(0); need > 0; ordinal++ {
 			pod, exists := c[ordinal]
 			switch {
 			case !exists:
 				p.Create = append(p.Create, ordinal)
-			case isTerminating(pod) || finished[ordinal]:
+			case persistent && (isTerminating(pod) || finished[ordinal]):
 				if waiting == "" {
 					waiting = pod.Name
 				}
@@ -117,7 +120,7 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 			need--
 		}
 	case live > p.Desired:
-		p.Delete = append(p.Delete, scaleDownVictims(c, ordinals, finished, live-p.Desired)...)
+		p.Delete = append(p.Delete, scaleDownVictims(c, ordinals, finished, hash, live-p.Desired)...)
 	}
 
 	var next *corev1.Pod
@@ -160,7 +163,12 @@ func stabilize(
 	target int32,
 	now time.Time,
 ) (int32, *chromecellv1alpha1.PendingScaleDown, time.Duration) {
-	if spec.Autoscaling == nil || target >= desired {
+	if spec.Autoscaling == nil {
+		return target, nil, 0
+	}
+	// A lowered maxReplicas applies at once, also to a size held for the delay.
+	desired = min(desired, spec.Autoscaling.MaxReplicas)
+	if target >= desired {
 		return target, nil, 0
 	}
 	delay := time.Duration(ptr.Deref(spec.Autoscaling.ScaleDownDelaySeconds,
@@ -186,22 +194,28 @@ func stabilize(
 }
 
 // scaleDownVictims picks up to n unleased live cells: unready ones first,
-// then idle ones, each from the highest ordinal down. Leased cells are never
-// candidates; with too few candidates the pool simply stays larger.
-func scaleDownVictims(c cells, ordinals []int32, finished map[int32]bool, n int32) []deletion {
-	var unready, idle []deletion
+// then idle ones; within each, outdated cells first (they would be replaced
+// anyway), then the highest ordinal. Leased cells are never candidates; with
+// too few candidates the pool simply stays larger.
+func scaleDownVictims(c cells, ordinals []int32, finished map[int32]bool, hash string, n int32) []deletion {
+	// Buckets in deletion order: unready outdated, unready current, idle
+	// outdated, idle current.
+	var buckets [4][]deletion
 	for _, ordinal := range slices.Backward(ordinals) {
 		pod := c[ordinal]
 		if isTerminating(pod) || finished[ordinal] || isLeased(pod) {
 			continue
 		}
+		rank := 0
 		if isIdle(pod) {
-			idle = append(idle, deletion{Pod: pod, Reason: deleteScaleDown})
-		} else {
-			unready = append(unready, deletion{Pod: pod, Reason: deleteScaleDown})
+			rank = 2
 		}
+		if pod.Labels[chromecellv1alpha1.LabelTemplateHash] == hash {
+			rank++
+		}
+		buckets[rank] = append(buckets[rank], deletion{Pod: pod, Reason: deleteScaleDown})
 	}
-	victims := append(unready, idle...)
+	victims := slices.Concat(buckets[:]...)
 	return victims[:min(int(n), len(victims))]
 }
 
@@ -209,6 +223,11 @@ func scaleDownVictims(c cells, ordinals []int32, finished map[int32]bool, n int3
 // unleased unready ones first, then idle ones, each the highest ordinal.
 // Leased outdated cells are replaced when their session ends, because the
 // release deletes the pod and the recreated one uses the current template.
+//
+// The gate only limits proactive replacement. Cells recreated after a
+// release or created by a scale-up always use the current template, so a
+// broken template still spreads through a busy pool as sessions end; the
+// Ready and UpToDate conditions show it, and the fix is to roll the spec back.
 func planRollout(c cells, ordinals []int32, finished map[int32]bool, hash string) (rolloutStatus, *corev1.Pod) {
 	var r rolloutStatus
 	var unready, idle *corev1.Pod
@@ -220,7 +239,7 @@ func planRollout(c cells, ordinals []int32, finished map[int32]bool, hash string
 		if pod.Labels[chromecellv1alpha1.LabelTemplateHash] == hash {
 			if !isReady(pod) && r.WaitingFor == "" {
 				// A cell on the current template that is not ready may be a
-				// broken template: no further replacement until it is.
+				// broken template: replace nothing more proactively until it is.
 				r.WaitingFor = pod.Name
 			}
 			continue

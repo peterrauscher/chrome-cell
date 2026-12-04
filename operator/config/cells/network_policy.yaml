@@ -1,6 +1,18 @@
 # Cells expose an unauthenticated browser (CDP on 9223, KasmVNC on 3000).
 # Only the gateway, and pods that opt in with chrome-cell.access/cdp: "true",
-# may reach them. Browsing needs open egress.
+# may reach them.
+#
+# Egress: the browser runs pages from anywhere, so it must not reach
+# cluster-internal addresses (the gateway, the Kubernetes API, cloud metadata
+# at 169.254.169.254, other services and pods). Cells may resolve names
+# through kube-dns and reach every public address. Private, loopback,
+# link-local, CGNAT and IPv6 ULA ranges are excluded. A cluster DNS that is not
+# kube-system/k8s-app=kube-dns, or NodeLocal DNSCache on a link-local address,
+# needs its own rule.
+#
+# To let cells browse LAN sites, add an egress rule for your LAN range in an
+# overlay (see k8s/homelab/cells-lan-egress.yaml). That also opens the nodes on
+# that range, including any NodePort.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -28,4 +40,31 @@ spec:
     - protocol: TCP
       port: 3000
   egress:
-  - {}
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 169.254.0.0/16
+        - 100.64.0.0/10
+        - 127.0.0.0/8
+    - ipBlock:
+        cidr: ::/0
+        except:
+        - fc00::/7
+        - fe80::/10
+        - ::1/128

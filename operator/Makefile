@@ -104,7 +104,7 @@ PLATFORMS ?= linux/arm64,linux/amd64
 docker-buildx: ## Build and push a multi-arch manager image (PLATFORMS).
 	- $(CONTAINER_TOOL) buildx create --name chrome-cell-operator-builder
 	$(CONTAINER_TOOL) buildx use chrome-cell-operator-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
 	- $(CONTAINER_TOOL) buildx rm chrome-cell-operator-builder
 
 .PHONY: build-installer

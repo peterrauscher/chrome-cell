@@ -4,7 +4,20 @@ Kubernetes operator for chrome-cell. A `BrowserPool` (group `chrome-cell.peterra
 version `v1alpha1`, short name `bpool`) runs a pool of browser cells: one Pod per cell, created
 and deleted by the operator itself, behind a headless Service. The operator sizes the pool (fixed,
 or from the number of leased cells), recreates cells the gateway deletes when a session ends, and
-rolls out template changes one cell at a time. It never deletes a leased cell.
+rolls out template changes one cell at a time.
+
+The operator never deletes or replaces a leased cell. A leased cell can still go away in four
+deliberate cases:
+
+- a liveness-probe restart of a hung browser's container;
+- deleting the BrowserPool: owner references garbage-collect all of its cells, leased ones
+  included (the profile claims stay);
+- an eviction of a leased cell that is not Ready (the PodDisruptionBudget lets unhealthy pods go,
+  so a drain cannot hang on a dead browser);
+- involuntary disruptions such as a node failure.
+
+`kubectl delete -k config/default` (or `make undeploy`) deletes namespace `chrome-cell`, and with
+it every profile claim.
 
 The gateway leases a cell by annotating its pod; the operator only checks whether that annotation
 is present. The label and annotation keys both sides use live in `api/v1alpha1/cell_contract.go`.
@@ -12,6 +25,16 @@ is present. The label and annotation keys both sides use live in `api/v1alpha1/c
 `config/` holds everything installable: `kubectl apply -k config/default` installs the CRD, the
 operator, the gateway, and the cells' NetworkPolicy and PodDisruptionBudget into namespace
 `chrome-cell`. Create a pool from `config/samples/` afterwards.
+
+- The NetworkPolicy admits ingress to 9223 and 3000 from the gateway and from pods labeled
+  `chrome-cell.access/cdp: "true"`. Egress is DNS to kube-dns plus public addresses only: pages
+  cannot reach the gateway, the Kubernetes API, cloud metadata or anything else on private,
+  loopback, link-local, CGNAT or ULA ranges. Open a LAN range in an overlay
+  (`k8s/homelab/cells-lan-egress.yaml` shows how).
+- The PodDisruptionBudget refuses evictions of Ready cells labeled `leased=true`. It uses an
+  integer `minAvailable` no pool can reach rather than `maxUnavailable: 0`: with `maxUnavailable`
+  the disruption controller counts expected pods through the BrowserPool scale subresource
+  (`spec.replicas`), which autoscaled pools ignore.
 
 ## Make targets
 
@@ -41,18 +64,33 @@ operator, the gateway, and the cells' NetworkPolicy and PodDisruptionBudget into
 - `children.go` renders the headless Service (server-side apply, field owner
   `chrome-cell-operator`), the cell pod template and its hash, and per-cell profile claims.
   `cell_security.go` holds the cell's security posture (Pod Security "baseline": seccomp
-  RuntimeDefault, no privilege escalation, a minimal capability set) and what
-  `spec.cell.chromeSandbox: true` changes (Chrome's sandbox on, seccomp Unconfined).
+  RuntimeDefault, no privilege escalation, a minimal capability set, `fsGroupChangePolicy:
+  OnRootMismatch`) and what `spec.cell.chromeSandbox: true` changes (Chrome's sandbox on, seccomp
+  Unconfined).
 - `status.go` derives status and conditions from the same observations and plan.
 - `browserpool_controller.go` is the thin shell: list cells, plan, apply the Service, create
-  cells, issue the deletes, patch status, emit events.
+  cells, patch status, issue the deletes, emit events.
 
 Every delete carries the observed pod's `uid` and `resourceVersion` and targets a pod observed
 without a lease. The gateway's lease patch changes the resourceVersion, so a lease written in the
 meantime makes the delete fail and the cell survives. That conditional delete is the operator's
-whole compare-and-swap; no other controller acts on its behalf. A write that loses a race (a
-conflicting delete, a create of a name that exists, a status conflict) requeues the pool after a
-second.
+whole compare-and-swap; no other controller acts on its behalf.
+
+Order within a pass: creates, then the status patch under an optimistic lock, then the deletes.
+When deletes follow, the status patch is sent even if status did not change, so a plan made from a
+stale cached pool (an old desired size or scale-down window) or by a second leader conflicts there
+and its deletes are skipped. A write that loses a race (a conflicting delete or status patch, a
+create of a name that turns out to be this pool's cell) re-plans after a second.
+
+A cell that cannot be created does not stop the pass:
+
+| cause | `Ready` reason | handling |
+| --- | --- | --- |
+| API server rejects the pod or claim (Pod Security, quota, ...) | `CreateFailed` | Warning event, error returned for backoff |
+| a pod the pool does not own holds the cell's name | `CellNameTaken` | Warning event, retry in 30 s |
+| the cell's profile claim is being deleted | `ProfileClaimTerminating` | Warning event, retry in 30 s; then a new, empty claim |
+
+The Warning event is emitted once per distinct message.
 
 Sizing:
 
@@ -60,11 +98,14 @@ Sizing:
   `spec.autoscaling`.
 - Desired size (`status.desiredReplicas`): growth is immediate. An autoscaled pool shrinks only
   after the target stayed below the desired size for `scaleDownDelaySeconds`, then to the highest
-  target seen in that window. The window lives in `status.scaleDown`, so it survives restarts.
-- Below the desired size: create pods at the lowest ordinals that are not live. An ordinal whose
-  old pod is still terminating waits for it, so a persistent cell gets its own profile claim back.
-- Above it: delete unleased cells, unready ones first, then idle ones from the highest ordinal
-  down. With only leased cells left, the pool stays larger until sessions end.
+  target seen in that window; a lowered `maxReplicas` applies at once. The window lives in
+  `status.scaleDown`, so it survives restarts.
+- Below the desired size: create pods at the lowest ordinals that are not live. In a persistent
+  pool an ordinal whose old pod is still terminating waits for it, so the cell gets its own
+  profile claim back. An ephemeral pool takes the next free ordinal instead.
+- Above it: delete unleased cells, unready ones first, then idle ones; within each, outdated cells
+  first, then the highest ordinal. With only leased cells left, the pool stays larger until
+  sessions end.
 - Pods in a terminal phase (`Failed`, `Succeeded`, for example after an eviction) are deleted if
   unleased and recreated.
 
@@ -72,19 +113,30 @@ Persistent pools create PVC `config-<cell>` before the cell, if it does not exis
 owner and the operator never deletes it, so profiles outlive cells and pools.
 
 Rollouts: each cell carries `chrome-cell.peterrauscher.dev/template-hash`, a hash of the rendered
-pod template. A cell with another hash is outdated. The operator deletes one unleased outdated cell
-(unready ones first, then the highest ordinal) and starts the next only when no cell is missing,
-being created or deleted, or terminating, and every cell on the current template is Ready. A
-broken template therefore stops the rollout after one cell. Leased outdated cells are replaced
-when their session ends.
+pod template. A cell with another hash is outdated. The operator proactively deletes one unleased
+outdated cell (unready ones first, then the highest ordinal) and starts the next only when no cell
+is missing, being created or deleted, or terminating, and every cell on the current template is
+Ready. That gate stops *proactive* replacement after one cell when a template is broken. It does
+not stop the broken template from spreading: cells recreated after a session ends and cells added
+by a scale-up always use the current template, so a busy pool degrades as sessions end. `Ready` and
+`UpToDate` show it; the fix is to roll the spec back. Leased outdated cells are replaced when their
+session ends.
 
 Cell changes that matter to the plan (lease presence, readiness, idleness, deletion, terminal
 phase) reconcile the pool at once; lease renewals do not.
 
+Events (on the pool): `ReplacingCell`, `RecreatingCell` (terminal phase), `RemovedCell`
+(scale-down), the Warning events above, and `ScaledUp`/`ScaledDown` for fixed pools only (an
+autoscaled pool resizes with every lease; `status.desiredReplicas` carries that).
+
 ## Tests
 
-`plan_test.go` table-tests the planning rules. The Ginkgo suite runs on envtest (a real API server
-without scheduler, kubelet or garbage collector) and covers CRD defaults and validation, profile
-claim reuse, Pod Security admission of the rendered cells, a conditional delete losing to a
-concurrent lease, a create of an existing cell, scale-down order with status counts, and a
-converged reconcile making no writes. End-to-end tests live in the repository's `test/e2e`.
+`plan_test.go` table-tests the planning rules. `children_test.go` pins the rendered template with a
+golden hash: a rendering change rolls every idle cell, so update the hash only on purpose. The
+Ginkgo suite runs on envtest (a real API server without scheduler, kubelet, garbage collector or
+disruption controller) and covers CRD defaults and validation, profile claim reuse and a claim
+being deleted, Pod Security admission of the rendered cells and a rejected create, a foreign pod
+holding a cell's name, a conditional delete losing to a concurrent lease, deletes skipped after a
+stale read, scale-down order with status counts, and a converged reconcile making no writes.
+End-to-end tests (including the PodDisruptionBudget and egress policy) live in the repository's
+`test/e2e`.

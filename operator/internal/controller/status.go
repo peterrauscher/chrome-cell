@@ -10,8 +10,17 @@ import (
 	chromecellv1alpha1 "github.com/peterrauscher/chrome-cell/operator/api/v1alpha1"
 )
 
-// poolStatus derives the pool's status from this reconcile's observations and plan.
-func poolStatus(pool *chromecellv1alpha1.BrowserPool, p *poolPlan) chromecellv1alpha1.BrowserPoolStatus {
+// cellProblem is why a cell could not be created. It overrides the Ready
+// condition until the cause goes away.
+type cellProblem struct {
+	Reason, Message string
+}
+
+// poolStatus derives the pool's status from this reconcile's observations,
+// plan and the first cell problem met while creating cells (nil if none).
+func poolStatus(
+	pool *chromecellv1alpha1.BrowserPool, p *poolPlan, problem *cellProblem,
+) chromecellv1alpha1.BrowserPoolStatus {
 	n := p.Counts
 	status := chromecellv1alpha1.BrowserPoolStatus{
 		DesiredReplicas: p.Desired,
@@ -40,9 +49,12 @@ func poolStatus(pool *chromecellv1alpha1.BrowserPool, p *poolPlan) chromecellv1a
 	}
 
 	ready := fmt.Sprintf("%d/%d cells ready", n.ready, p.Desired)
-	if n.ready >= p.Desired {
+	switch {
+	case problem != nil:
+		set(chromecellv1alpha1.ConditionReady, metav1.ConditionFalse, problem.Reason, problem.Message)
+	case n.ready >= p.Desired:
 		set(chromecellv1alpha1.ConditionReady, metav1.ConditionTrue, chromecellv1alpha1.ReasonCellsReady, ready)
-	} else {
+	default:
 		set(chromecellv1alpha1.ConditionReady, metav1.ConditionFalse, chromecellv1alpha1.ReasonCellsNotReady, ready)
 	}
 

@@ -26,10 +26,20 @@ const (
 
 // Condition types and reasons reported in BrowserPool status.
 const (
-	// ConditionReady is True when at least the desired number of cells are ready.
+	// ConditionReady is True when at least the desired number of cells are
+	// ready. A cell that cannot be created sets it False with one of the
+	// problem reasons, whose message names the cell and the cause.
 	ConditionReady      = "Ready"
 	ReasonCellsReady    = "CellsReady"
 	ReasonCellsNotReady = "CellsNotReady"
+	// ReasonCreateFailed: the API server rejected a cell or its profile claim
+	// (Pod Security, quota, ...).
+	ReasonCreateFailed = "CreateFailed"
+	// ReasonCellNameTaken: a pod this operator does not manage holds a cell's name.
+	ReasonCellNameTaken = "CellNameTaken"
+	// ReasonProfileClaimTerminating: a cell waits for its profile claim, which
+	// is being deleted, to go away before it can be recreated with a new one.
+	ReasonProfileClaimTerminating = "ProfileClaimTerminating"
 
 	// ConditionUpToDate is True when every cell runs the current pod template.
 	ConditionUpToDate         = "UpToDate"

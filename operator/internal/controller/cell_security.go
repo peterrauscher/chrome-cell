@@ -30,8 +30,11 @@ func cellPodSecurityContext(chromeSandbox bool) *corev1.PodSecurityContext {
 		seccomp = corev1.SeccompProfileTypeUnconfined
 	}
 	return &corev1.PodSecurityContext{
-		FSGroup:        ptr.To[int64](1000),
-		SeccompProfile: &corev1.SeccompProfile{Type: seccomp},
+		FSGroup: ptr.To[int64](1000),
+		// Every session ends by recreating the pod; a recursive chown of a
+		// large persistent profile on each start would delay the cell.
+		FSGroupChangePolicy: new(corev1.FSGroupChangeOnRootMismatch),
+		SeccompProfile:      &corev1.SeccompProfile{Type: seccomp},
 	}
 }
 
