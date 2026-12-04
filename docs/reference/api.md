@@ -186,7 +186,7 @@ Lock and keepalive read the lease from the source of truth before writing, so th
 
 ## Browser connections
 
-All of these are WebSockets unless noted. Before the upgrade they can fail with an HTTP error: 400 for a plain HTTP request, 401, 404 `session_not_found`, 502 `upstream_unavailable` when the cell's browser does not answer within 10 seconds.
+All of these are WebSockets unless noted. Before the upgrade they can fail with an HTTP error: 400 for a plain HTTP request, 401, 404 `session_not_found`, 502 `upstream_unavailable` when the cell's browser does not answer within 10 seconds, or 503 `shutting_down` when this replica is stopping (retry: another replica serves you). A socket upgraded while shutdown begins is closed with 1001 at once.
 
 ### `GET /v1/sessions/{id}/cdp`
 
@@ -314,7 +314,7 @@ Key input (`kind: "key"`):
 
 ### Cast errors and closing
 
-Before the upgrade: 400 for a plain HTTP request, 401, 404 `session_not_found`, 502 `upstream_unavailable`.
+Before the upgrade: 400 for a plain HTTP request, 401, 404 `session_not_found`, 502 `upstream_unavailable`, 503 `shutting_down`.
 
 After it, see the close codes below. A viewer that lets more than 32 control messages pile up unsent is closed with 1013.
 
@@ -354,5 +354,6 @@ Every error body is:
 | 503 | `no_capacity` | No matching idle cell within `wait` | `Retry-After: 2` |
 | 503 | `not_ready` | The cell store has not synced yet | `Retry-After: 1` |
 | 503 | `store_unavailable` | Kubernetes API failure, a write that kept conflicting, or a release still in progress | `Retry-After: 1` |
+| 503 | `shutting_down` | This replica is stopping and refuses new WebSockets. Retry: another replica serves you. | `Retry-After: 1`, `Connection: close` |
 
 Other HTTP errors raised by the server framework use the code `http_error`.

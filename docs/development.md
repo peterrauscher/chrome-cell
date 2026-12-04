@@ -71,16 +71,51 @@ Both suites drive a running stack the way an agent harness does, with Playwright
 
 ```bash
 make build
-make e2e                 # Compose, on http://localhost:38200 with a random token
-make e2e-k8s             # k3d cluster chrome-cell-e2e, on http://localhost:38300
+make e2e                 # Compose, on http://127.0.0.1:38200 with a random token
+make e2e-k8s             # k3d cluster chrome-cell-e2e, on http://127.0.0.1:38300
 make e2e E2E_ARGS='-k lock'
 ```
 
-- `make e2e` starts the Compose file as project `cc-e2e` with a fresh token, runs the suite and removes the stack.
-- `make e2e-k8s` creates the k3d cluster `chrome-cell-e2e`, imports the images, installs the platform from `test/e2e/k8s/` (with a token and three pools: `basic`, `elastic`, `persistent`), runs the suite and deletes the cluster.
+- `make e2e` starts the Compose file as project `cc-e2e` with a fresh token, runs the suite and removes the stack. It runs 35 scenarios in about 2.5 minutes on the machine in [operations.md](operations.md#measured-numbers).
+- `make e2e-k8s` creates the k3d cluster `chrome-cell-e2e`, imports the images, installs the platform from `test/e2e/k8s/` (with a token and three pools: `basic`, `elastic`, `persistent`), runs the suite and deletes the cluster. It runs 47 scenarios in about 6 minutes, about 85 s of that for setup.
 - `KEEP=1` leaves the stack or cluster running afterwards. `E2E_GATEWAY_PORT` changes the host port. `TAG` picks other images.
 
-Scenarios marked for one target are deselected on the other. The Kubernetes-only scenarios cover install convergence, pod security, the NetworkPolicy, eviction of leased cells, recycling, autoscaling up and down, scale-down and rollouts that spare a leased cell, persistent profiles across recycling, and sessions across gateway replicas. The Compose-only scenarios cover browser restarts on release and the per-cell networks (`test_compose_isolation.py`).
+Scenarios marked for one target are deselected on the other, not skipped. Unmarked scenarios run on both.
+
+### Running one scenario against a kept stack
+
+1. Start the stack once and keep it: `KEEP=1 test/e2e/compose.sh -k health`. On exit the script prints the gateway URL and the token.
+2. Run any scenario against it from `test/e2e/`, with the same variables the script sets:
+
+   ```bash
+   cd test/e2e
+   E2E_TARGET=compose E2E_GATEWAY_URL=http://127.0.0.1:38200 E2E_TOKEN=<token> \
+   E2E_POOL=default E2E_POOL_SIZE=2 E2E_ARTIFACTS=/tmp/e2e E2E_COMPOSE_PROJECT=cc-e2e \
+     uv run pytest -k <name>
+   ```
+
+3. For k3d, keep the cluster with `KEEP=1 test/e2e/k8s.sh -k <expr>`, then use `E2E_TARGET=k8s E2E_GATEWAY_URL=http://127.0.0.1:38300 E2E_POOL=basic E2E_POOL_SIZE=2 E2E_KUBECONFIG=.cache/e2e/chrome-cell-e2e.kubeconfig E2E_NAMESPACE=chrome-cell` and the token from the `chrome-cell-gateway` Secret. Or run `test/e2e/k8s.sh -k <expr>` directly, which builds a fresh cluster each time.
+
+Remove a kept stack with `docker compose -p cc-e2e down --volumes`, or a kept cluster with `k3d cluster delete chrome-cell-e2e`.
+
+### What the scenarios prove
+
+| Area | Scenarios | Target | Behavior proven |
+| --- | --- | --- | --- |
+| Health and auth | `test_health_ready_metrics`, `test_unauthenticated_requests_are_rejected`, `test_websocket_auth` | both | Probes and metrics answer without a token. Everything else needs it, the token does not work as a cookie, and WebSockets reject a missing token before the upgrade. |
+| Tickets | `test_desktop_cookie_flow`, `test_desktop_ticket_is_bound_to_its_session`, `test_devtools_frontend` | both | `?token=` is traded for a ticket bound to one cell or session. It is refused on another cell, on another session's DevTools, on `/v1/**`, and after its session ends. Ticket sockets need the gateway's Origin. |
+| Untrusted cells | `test_cells_are_untrusted_clients` | both | From inside a cell the API answers 403 even with the token (k3d: unreachable or 403). `/healthz` still answers. |
+| Compose hardening | `test_cells_cannot_reach_each_other`, `test_gateway_port_is_loopback_only`, `test_empty_token_is_a_startup_error`, `test_shutdown_closes_late_sockets` | Compose | Cells cannot reach each other. The port is published on 127.0.0.1. An empty `GATEWAY_TOKEN` stops the gateway. A socket still upgrading at SIGTERM gets 503 or 1001, never stays open. |
+| Human control | `test_human_lock_pauses_agent`, `test_cast_frames_and_human_input` | both | The lock holds the agent's in-flight call until hand-back. The cast streams frames, and its input reaches the page only under a human lock. |
+| Desktop | `test_desktop_page_and_socket`, `test_desktop_requires_a_lease` | both | A leased cell serves KasmVNC and an RFB socket. An idle cell answers 409, an unknown one 404. |
+| Sessions | `test_acquire_and_screenshot`, `test_acquire_on_connect`, `test_sessions_never_share_a_cell`, `test_concurrency_hammer`, `test_cells_api` | both | Explicit sessions and `/v1/connect` work with Playwright, over WebSocket and HTTP discovery. Concurrent acquires never share a cell. Cells report state, `profile` and session. |
+| Capacity and lifetime | `test_capacity_exhaustion_and_wait`, `test_unknown_pool_has_no_capacity`, `test_renewal_rule`, `test_abandoned_wait_leaves_no_orphan` | both | A full pool answers `no_capacity` and a waiter gets the freed cell. Leases expire without an attached agent or a human-controlled cast, and outlive five TTLs with one. An abandoned wait leaves no session. |
+| Recycling | `test_release_restarts_the_browser` (Compose), `test_released_cells_are_recycled`, `test_profile_survives_recycling`, `test_unscoped_acquires_skip_persistent_cells` (k3d) | per scenario | A release leaves no tabs, cookies or storage. Ephemeral pools return to their idle count, possibly under new names. A persistent cell comes back under its name with its cookies. Unscoped acquires never get persistent cells. |
+| Gateway replicas | `test_sessions_resolve_on_any_replica`, `test_lock_across_replicas`, `test_gateway_pod_loss_keeps_session` | k3d | Any replica serves any session, a lock through one pauses a socket on the other, and losing a gateway pod keeps the session. |
+| Platform | `test_install_converges`, `test_cell_pod_security`, `test_network_policy`, `test_cell_egress_is_public_only`, `test_cell_reaches_public_internet`, `test_failed_create_is_visible`, `test_minimum_wake_rule` | k3d | The install becomes Ready. Cells meet Pod Security. Only labeled pods reach cells, and cells reach DNS and public addresses only. A sandboxed pool shows `CreateFailed` without disturbing other pools. The CRD rejects a pool that could never offer a cell. |
+| Scaling and safety | `test_leased_cells_resist_eviction`, `test_elastic_pool_grows_and_shrinks`, `test_leased_cell_survives_operator_and_gateway_churn`, `test_rollout_spares_leased_cell` | k3d | Evicting a leased cell answers 429. The autoscaled pool grows and shrinks. Through scale-down, a rollout and the loss of every gateway pod, a leased cell keeps its pod and CDP keeps working. A rollout finishes after the leased cell's release. |
+
+`test_cell_reaches_public_internet` is skipped when the host is offline.
 
 ### Reading e2e artifacts
 

@@ -187,7 +187,7 @@ Profile claims survive all of these.
 
 Leases live on the cell pods, so any gateway replica can serve any session, and the gateway Deployment can be scaled or rolled freely. What a gateway restart does to connections:
 
-- Every WebSocket on the stopping replica is closed with code 1001.
+- The stopping replica refuses new WebSocket upgrades with HTTP 503 `shutting_down` (`Retry-After: 1`), and closes every open WebSocket, including one caught mid-upgrade, with code 1001. Clients retry and reach another replica ([connecting.md](connecting.md#gateway-restarts)).
 - Sessions from `/v1/connect` on that replica are released, because their lifetime is the socket.
 - Sessions from `POST /v1/sessions` stay leased. Clients reconnect to `cdpUrl` and reach another replica.
 

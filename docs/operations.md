@@ -30,25 +30,28 @@ The gateway's memory grows with open connections. Each agent connection can hold
 
 ## Measured numbers
 
-These come from the repository's end-to-end suite and the cell image's acceptance tests, run on one Apple-silicon laptop: k3d (one node) or Docker Compose under OrbStack, arm64 images, the small test pools from `test/e2e/k8s/pools.yaml`. They are what one machine showed across a few runs, not a benchmark. Ranges are the spread between runs.
+These come from the repository's end-to-end suite and the cell image's acceptance tests, run on one Apple-silicon laptop: k3d (one node) or Docker Compose under OrbStack, arm64 images, the small test pools from `test/e2e/k8s/pools.yaml`. They are what one machine showed in the final runs (two per target), not a benchmark. Ranges are the spread between runs. Kubernetes pod timestamps have 1 s resolution.
 
 | What | Where | Value |
 | --- | --- | --- |
-| Cell boot, pod created to Ready | k3d | 2 s p50, 3 s max (1 s resolution) |
-| Recycle, session released to a new idle cell | k3d | 2.7 to 5.0 s p50 |
-| Release to the next lease, for an acquire that was waiting | k3d | 2.4 to 4.4 s |
-| Scale-up, 1 warm cell to 3 leased cells | k3d | 3.5 to 5.4 s |
-| Acquire answered (granted or refused), p50 / p95 | k3d, 2-cell pool, bursts of 16 and 4 churning clients | 26 to 67 ms / 41 to 84 ms |
-| Acquire granted, p50 | k3d | about 16 to 26 ms |
-| Release to the next lease (browser restart) | Compose | 1.3 s |
-| Acquire answered, p50 / p95 | Compose, 2 cells, bursts of 24 and 8 churning clients | 1.5 ms / 14 ms |
-| Acquire granted, p50 | Compose | about 7 ms |
-| Take control to agent paused | both | under the 2 s resolution of the probe |
+| Cell boot, pod created to Ready | k3d | at install: 2 to 2.5 s p50, 3 s max. On recycle: 1 to 2 s p50 |
+| Ephemeral recycle, session released to a new idle cell | k3d | 1.8 to 2.8 s p50 |
+| Persistent recycle, session released to the same cell idle again | k3d | 3.4 s (one earlier run: 4.7 s) |
+| Release to the next waiting acquire | k3d | 2.2 to 2.4 s |
+| Scale-up, 1 warm cell to 3 leased cells | k3d | 4.0 to 4.4 s |
+| Acquire answered (granted or refused), p50 / p95 | k3d, 2-cell pool, a burst of 16 and 4 churning clients | 25.5 to 36.7 ms / 40 to 57 ms |
+| Acquire granted, p50 | k3d | 13 to 17 ms (4 samples per run) |
+| Release to idle (browser restart) | Compose | 1.29 s |
+| Release to the next waiting acquire | Compose | 1.30 s |
+| Acquire answered, p50 / p95 | Compose, 2 cells, a burst of 24 and 8 churning clients | 1.6 to 2.0 ms / 14.8 to 15.7 ms |
+| Acquire granted, p50 | Compose | 7.4 to 8.1 ms |
+| Take control to agent paused, same and cross replica | both | under the 2 s resolution of the probe |
+| Stack setup | both | Compose stack up in 8 s. k3d cluster, image import and pools Ready in about 85 s |
 | Cold start of a cell container to CDP ready | Docker, arm64 | 0.6 s (amd64 under emulation: 3.6 to 5.4 s) |
 | Browser back after a crash (`kill -9`) | Docker, arm64 | 1.2 s, without a container restart |
 | Idle memory per cell | Docker, arm64 | 227 to 271 MiB |
 
-The "granted" latencies rest on 4 or 5 samples per run, so the "answered" numbers are the firmer ones. In a real cluster, recycle and boot times also include pulling the image the first time on each node, and for persistent pools on network storage, detaching and attaching the volume.
+The "granted" latencies rest on a handful of samples per run, so the "answered" numbers are the firmer ones. In a real cluster, recycle and boot times also include pulling the image the first time on each node, and for persistent pools on network storage, detaching and attaching the volume.
 
 ## Scaling model
 

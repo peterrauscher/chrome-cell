@@ -25,7 +25,7 @@ All query parameters are optional:
 | `holder` | empty | Stored as the session's `holder`. |
 | `wait` | `CONNECT_WAIT_SECONDS` (30) | Seconds to wait for a free cell, capped at `MAX_WAIT_SECONDS`. |
 
-Any other parameter (except `token`) is rejected with 400. The session uses the gateway's `DEFAULT_TTL_SECONDS`, and the gateway renews it for as long as the socket is attached. When the socket closes, for any reason, the gateway releases the cell. When the gateway itself shuts down (for example during a rolling update), it closes these sockets with code 1001 and releases their cells.
+Any other parameter (except `token`) is rejected with 400. The session uses the gateway's `DEFAULT_TTL_SECONDS`, and the gateway renews it for as long as the socket is attached. When the socket closes, for any reason, the gateway releases the cell. When the gateway itself shuts down (for example during a rolling update), it closes these sockets with code 1001 and releases their cells. See [Gateway restarts](#gateway-restarts).
 
 If no cell frees up within `wait`, the upgrade is refused with HTTP 503 before any WebSocket exists. Clients report this as a failed handshake.
 
@@ -209,6 +209,17 @@ Plan for this:
 - Read the lock with `GET /v1/sessions/{id}` (`"lock": "human"`). The Python handoff example polls it after asking for help.
 - Do not stream large amounts of traffic while paused. More than 10,000 held messages or 64 MiB closes the agent connection with code 1013.
 
+## Gateway restarts
+
+A gateway replica that stops (a rolling update, a scale-down, a node drain) refuses new WebSocket upgrades with HTTP 503 `shutting_down` and `Retry-After: 1`. A socket that was already open, or was being upgraded at that moment, is closed with code 1001. No socket is left open without a close frame.
+
+Clients should treat both as "try again":
+
+- With `/v1/connect`, the session ended with the socket. Connect again: a new cell is leased, and the old browser's state is gone.
+- With an explicit session, the lease survives. Reconnect to the same `cdpUrl` after about a second. Behind a Service or load balancer, the retry reaches another replica.
+
+With Compose there is only one gateway, so a restart means waiting for it to come back.
+
 ## WebSocket pings
 
 Every WebSocket the gateway serves to a client (CDP, live view, desktop) gets a ping every 30 seconds and must answer within 15 seconds, or the gateway closes it. Without this, a crashed client on a half-open connection would keep its lease alive forever. When the gateway closes a socket (a release, a shutdown) and the client has stopped reading, the gateway cuts the connection about 2 seconds later, so a stuck client cannot hold up a release.
@@ -222,7 +233,7 @@ The gateway closes an agent's CDP WebSocket with:
 | Code | Meaning |
 | --- | --- |
 | 1000 | The session ended: released, expired, or its cell changed hands. |
-| 1001 | The gateway is shutting down. A `/v1/connect` session is released. An explicit session stays leased: reconnect to its `cdpUrl`. |
+| 1001 | The gateway is shutting down. A `/v1/connect` session is released. An explicit session stays leased: reconnect to its `cdpUrl`. See [Gateway restarts](#gateway-restarts). |
 | 1011 | The connection to the browser was lost. |
 | 1013 | Too much traffic was held while a human had the lock. |
 
@@ -244,5 +255,6 @@ Errors are JSON: `{"error": {"code": "...", "message": "..."}}`. For a WebSocket
 | 503 `no_capacity` | No idle cell matched within `wait`. Retry after `Retry-After` seconds. |
 | 503 `not_ready` | The gateway has started but has not loaded its cell list yet. |
 | 503 `store_unavailable` | The Kubernetes API failed, or a release is still in progress (it continues in the background). |
+| 503 `shutting_down` | This gateway replica is stopping. Retry after `Retry-After` seconds: another replica serves you. |
 
 The full list is in the [API reference](reference/api.md#errors).
