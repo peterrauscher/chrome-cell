@@ -9,9 +9,10 @@ import uuid
 from collections.abc import Callable
 
 import pytest
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 
-from support.cdp import Cdp
+from support.cdp import Cdp, connect_through_restart
 from support.gateway import Gateway
 from support.kube import (
     GATEWAY_SELECTOR,
@@ -181,9 +182,8 @@ def test_leased_cell_survives_operator_and_gateway_churn(
         # Gateway loss: every replica goes, the socket with it; the session does not.
         old = {name(p) for p in kube.gateway_pods()}
         kube.run("delete", "pod", "-l", GATEWAY_SELECTOR, "--wait=false")
-        with pytest.raises(ConnectionClosed):
-            while True:
-                cdp.ws.recv(timeout=60)
+        # Each replica serves a 5 s lame duck, then closes its sockets with 1001.
+        assert cdp.until_closed(timeout=60) == CloseCode.GOING_AWAY
         cdp.close()
         cdp = _reconnect_through_gateway_loss(kube, keep["cdpUrl"], gw, old)
         intact("gateway loss")
@@ -263,14 +263,6 @@ def _titles(cdp: Cdp) -> set[str]:
     return {page["title"] for page in cdp.pages()}
 
 
-def _connect(url: str, gw: Gateway) -> Cdp | None:
-    """A CDP connection, or None while no gateway replica accepts it yet."""
-    try:
-        return Cdp(url, gw.auth)
-    except (OSError, InvalidHandshake):
-        return None
-
-
 def _env(pod: dict) -> dict[str, str]:
     (chrome,) = [c for c in pod["spec"]["containers"] if c["name"] == "chrome"]
     return {e["name"]: e.get("value", "") for e in chrome.get("env", [])}
@@ -279,21 +271,23 @@ def _env(pod: dict) -> dict[str, str]:
 def _reconnect_through_gateway_loss(kube: Kube, url: str, gw: Gateway, old: set[str]) -> Cdp:
     """Reconnect at once, as an agent would, and return a connection on a new replica.
 
-    While no replica is ready the Service may still route to a terminating one, which must
-    refuse the upgrade or close the socket with a close frame, never leave it hanging.
+    While no new replica is ready the Service may still route to an old one in its lame duck:
+    it accepts, then closes with 1001 when it shuts down. Then connect again, to a new one.
     """
-    cdp = until(lambda: _connect(url, gw), timeout=SETTLE, what="CDP through the Service",
-                interval=1)  # fmt: skip
+    cdp = connect_through_restart(url, gw.auth)
 
     def replaced() -> bool:
         pods = kube.json("get", "pods", "-l", GATEWAY_SELECTOR)["items"]
         return not old & {name(p) for p in pods} and len(kube.gateway_pods()) == 2
 
+    # An old replica takes its 5 s lame duck plus at most about 20 s of shutdown to go; the
+    # replacements start meanwhile.
     until(replaced, timeout=SETTLE, what="the gateway to be replaced", interval=1)
     try:
         cdp.pages()
     except ConnectionClosed as closed:
-        assert closed.rcvd is not None, "a replica dropped the socket without a close frame"
+        code = closed.rcvd.code if closed.rcvd is not None else None
+        assert code == CloseCode.GOING_AWAY, f"an old replica closed the socket with {code}"
         cdp.close()
-        cdp = until(lambda: _connect(url, gw), timeout=60, what="CDP on a new replica", interval=1)
+        cdp = connect_through_restart(url, gw.auth)
     return cdp

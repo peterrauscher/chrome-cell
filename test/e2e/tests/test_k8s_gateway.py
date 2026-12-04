@@ -6,10 +6,10 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import pytest
-from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 
-from support.cdp import Cdp
-from support.gateway import Gateway
+from support.cdp import Cdp, connect_through_restart
+from support.gateway import Gateway, Poller
 from support.kube import lease, name
 from support.pages import marker_page
 from support.stack import K8sStack
@@ -100,32 +100,46 @@ def test_lock_across_replicas(replicas: tuple[Replica, Replica], measure) -> Non
 
 
 def test_gateway_pod_loss_keeps_session(
-    k8s: K8sStack, gw: Gateway, replicas: tuple[Replica, Replica]
+    k8s: K8sStack, gw: Gateway, replicas: tuple[Replica, Replica], measure
 ) -> None:
-    """Deleting the gateway pod that carries a CDP socket keeps the session; reconnecting works"""
+    """Deleting the gateway pod that carries a CDP socket keeps the session, closes the socket
+    with 1001, and never hangs or fails a REST call except with 503 shutting_down"""
     kube = k8s.kube
     victim = replicas[0]
     session = victim.gateway.acquire(ttlSeconds=0)
     cell_before = kube.pod(session["cell"])
     assert cell_before is not None
-    cdp = Cdp(f"{victim.gateway.ws_url}/v1/sessions/{session['id']}/cdp", victim.gateway.auth)
-    try:
-        target = cdp.call("Target.createTarget", {"url": marker_page("survives")})["targetId"]
-        kube.run("delete", "pod", victim.pod, "--wait=false")
-        with pytest.raises(ConnectionClosed):
-            while True:
-                cdp.ws.recv(timeout=60)
-    finally:
-        cdp.close()
+    with Poller(gw, f"/v1/sessions/{session['id']}") as poller:
+        cdp = Cdp(f"{victim.gateway.ws_url}/v1/sessions/{session['id']}/cdp", victim.gateway.auth)
+        try:
+            target = cdp.call("Target.createTarget", {"url": marker_page("survives")})
+            kube.run("delete", "pod", victim.pod, "--wait=false")
+            # The victim serves a 5 s lame duck, then closes its sockets with 1001.
+            assert cdp.until_closed(timeout=60) == CloseCode.GOING_AWAY
+        finally:
+            cdp.close()
 
-    current = gw.session(session["id"])
-    assert current is not None
-    assert current["cell"] == session["cell"]
-    cell_after = kube.pod(session["cell"])
-    assert cell_after is not None
-    assert cell_after["metadata"]["uid"] == cell_before["metadata"]["uid"]
-    assert lease(cell_after)["id"] == session["id"]
-    with Cdp(f"{gw.ws_url}/v1/sessions/{session['id']}/cdp", gw.auth) as again:
-        assert target in {p["targetId"] for p in again.pages()}
+        current = gw.session(session["id"])
+        assert current is not None
+        assert current["cell"] == session["cell"]
+        cell_after = kube.pod(session["cell"])
+        assert cell_after is not None
+        assert cell_after["metadata"]["uid"] == cell_before["metadata"]["uid"]
+        assert lease(cell_after)["id"] == session["id"]
+        with connect_through_restart(
+            f"{gw.ws_url}/v1/sessions/{session['id']}/cdp", gw.auth
+        ) as again:
+            assert target["targetId"] in {p["targetId"] for p in again.pages()}
+        # Keep polling until the victim is gone and its replacement serves.
+        until(
+            lambda: kube.pod(victim.pod) is None and len(kube.gateway_pods()) == 2,
+            timeout=120,
+            what=f"{victim.pod} to be replaced",
+            interval=1,
+        )
+    measure("gateway_loss_rest_slowest_seconds", poller.slowest, "s", **poller.outcomes,
+            note="REST polls on new connections across a gateway pod replacement")  # fmt: skip
+    assert set(poller.outcomes) <= {"200", "503 shutting_down"}, poller.outcomes
+    assert poller.outcomes.get("200", 0) >= 10, poller.outcomes
     gw.release(session["id"])
     kube.run("rollout", "status", "deployment/chrome-cell-gateway", "--timeout=180s")

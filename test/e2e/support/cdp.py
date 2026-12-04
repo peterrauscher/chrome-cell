@@ -8,11 +8,47 @@ import time
 from contextlib import ExitStack
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.frames import CloseCode
 from websockets.sync.client import ClientConnection, connect
 
+from .gateway import RESTART_RETRY_SECONDS, is_shutting_down
 from .wait import until
 
 Json = dict[str, Any]
+
+
+def connect_through_restart(url: str, headers: dict[str, str] | None = None) -> Cdp:
+    """Connect while gateway replicas may be going away, per the gateway's client contract.
+
+    Retried on a new connection until RESTART_RETRY_SECONDS run out: an upgrade refused with
+    503 `shutting_down`, a refused TCP connection (no ready replica behind the Service yet), and
+    a socket closed 1001 right after the upgrade. Any other outcome is raised at once.
+    """
+    give_up = time.monotonic() + RESTART_RETRY_SECONDS
+    while True:
+        try:
+            cdp = Cdp(url, headers)
+        except InvalidStatus as refused:
+            answer = refused.response
+            if not is_shutting_down(answer.status_code, answer.body or b""):
+                raise
+            if time.monotonic() >= give_up:
+                raise
+        except ConnectionRefusedError:
+            if time.monotonic() >= give_up:
+                raise
+        else:
+            try:
+                cdp.call("Browser.getVersion")
+            except ConnectionClosed as closed:
+                cdp.close()
+                going_away = closed.rcvd is not None and closed.rcvd.code == CloseCode.GOING_AWAY
+                if not going_away or time.monotonic() >= give_up:
+                    raise
+            else:
+                return cdp
+        time.sleep(0.2)
 
 
 class CdpError(RuntimeError):
@@ -38,6 +74,18 @@ class Cdp:
 
     def close(self) -> None:
         self._exits.close()
+
+    def until_closed(self, timeout: float) -> int | None:
+        """Read until the server closes the socket; return its close code (None: no frame).
+
+        TimeoutError if it is still open after `timeout` seconds.
+        """
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                self.ws.recv(timeout=max(0.0, deadline - time.monotonic()))
+        except ConnectionClosed as closed:
+            return closed.rcvd.code if closed.rcvd is not None else None
 
     def send(self, method: str, params: Json | None = None, session: str | None = None) -> int:
         call_id = next(self._ids)
