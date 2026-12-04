@@ -1,0 +1,59 @@
+name: release
+
+# A v* tag publishes the three images at that tag, then a GitHub Release whose install.yaml runs
+# exactly those images.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Never cancel a release half way: the images could be pushed without the release that uses them.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  images:
+    uses: ./.github/workflows/image.yml
+    permissions:
+      contents: read
+      packages: write
+
+  release:
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # install-yaml renders with the operator's pinned kustomize, which it builds with Go.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+      - name: Render install.yaml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          make install-yaml IMAGE_TAG="$TAG"
+          # A release whose installer silently runs other images is worse than no release.
+          for image in chrome-cell-operator chrome-cell-gateway; do
+            grep -q "image: ghcr.io/peterrauscher/$image:$TAG\$" operator/dist/install.yaml \
+              || { echo "operator/dist/install.yaml does not pin $image:$TAG" >&2; exit 1; }
+          done
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=(--verify-tag --title "$TAG" --generate-notes)
+          # Semver pre-releases (v1.2.0-rc.1) must not become the repository's latest release.
+          if [[ $TAG == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${flags[@]}" operator/dist/install.yaml

@@ -1,0 +1,120 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same pull request or branch makes the running checks for it pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # go.mod pins Go 1.26: golangci-lint cannot read export data from newer toolchains.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+      # The operator Makefile installs its tools (golangci-lint with plugins, kustomize,
+      # controller-gen) into operator/bin; building them takes longer than the lint itself.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: operator/bin
+          key: operator-bin-lint-${{ runner.os }}-${{ hashFiles('operator/Makefile', 'operator/go.mod', 'operator/.custom-gcl.yml') }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.32" # same uv as gateway/Dockerfile
+          cache-dependency-glob: "**/uv.lock"
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - run: make lint
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+      # Holds controller-gen, setup-envtest and the envtest API server and etcd binaries.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: operator/bin
+          key: operator-bin-test-${{ runner.os }}-${{ hashFiles('operator/Makefile', 'operator/go.mod') }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.32" # same uv as gateway/Dockerfile
+          cache-dependency-glob: "**/uv.lock"
+      - run: make test
+      - name: Check generated files are committed
+        run: |
+          make -C operator manifests generate
+          git diff --exit-code
+
+  e2e-compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.32" # same uv as gateway/Dockerfile
+          cache-dependency-glob: "**/uv.lock"
+      # Stands in for `make build`: same tags, plus the image workflow's layer cache.
+      - uses: ./.github/actions/dev-images
+      - run: make e2e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e2e-compose
+          path: artifacts/e2e/compose
+
+  e2e-k8s:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # The cell image (~3.5 GB) exists three times during this job: in the BuildKit cache, in
+      # the Docker daemon and imported into the k3d node. The stock runner does not have that
+      # much free disk, so drop preinstalled SDKs nothing here uses (~15 GB).
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.32" # same uv as gateway/Dockerfile
+          cache-dependency-glob: "**/uv.lock"
+      - name: Install k3d
+        env:
+          K3D_VERSION: v5.9.0
+          K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/k3d" "https://github.com/k3d-io/k3d/releases/download/$K3D_VERSION/k3d-linux-amd64"
+          echo "$K3D_SHA256  $RUNNER_TEMP/k3d" | sha256sum --check --strict
+          sudo install -m 0755 "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+          k3d version
+      - uses: ./.github/actions/dev-images
+      - run: make e2e-k8s
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e2e-k8s
+          path: artifacts/e2e/k8s

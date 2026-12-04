@@ -1,0 +1,36 @@
+name: Build dev images
+description: >
+  Builds the cell, gateway and operator images for the runner's platform and loads them into the
+  runner's Docker daemon with the tags `make build` produces (`:dev`). Unlike `make build`, it
+  reads the layer cache the image workflow writes on main, so unchanged images build in seconds.
+
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    # Read-only cache: the image workflow is the single writer (scopes cell/gateway/operator), so
+    # pull requests do not evict main's multi-arch cache with their own.
+    - name: Build ghcr.io/peterrauscher/chrome-cell:dev
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: cell
+        load: true
+        tags: ghcr.io/peterrauscher/chrome-cell:dev
+        cache-from: type=gha,scope=cell
+
+    - name: Build ghcr.io/peterrauscher/chrome-cell-gateway:dev
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: gateway
+        load: true
+        tags: ghcr.io/peterrauscher/chrome-cell-gateway:dev
+        cache-from: type=gha,scope=gateway
+
+    - name: Build ghcr.io/peterrauscher/chrome-cell-operator:dev
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: operator
+        load: true
+        tags: ghcr.io/peterrauscher/chrome-cell-operator:dev
+        cache-from: type=gha,scope=operator
