@@ -38,6 +38,7 @@ type BrowserPoolSpec struct {
 
 // AutoscalingSpec sizes the pool from the number of leased cells.
 // +kubebuilder:validation:XValidation:rule="!has(self.minReplicas) || self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
+// +kubebuilder:validation:XValidation:rule="(has(self.minReplicas) ? self.minReplicas : 0) + (has(self.minIdle) ? self.minIdle : 1) >= 1",message="minReplicas + minIdle must be at least 1, or the pool can never get a cell to lease"
 type AutoscalingSpec struct {
 	// MinReplicas is the smallest pool size.
 	// +kubebuilder:default=0
@@ -59,7 +60,7 @@ type AutoscalingSpec struct {
 	// +optional
 	MinIdle *int32 `json:"minIdle,omitempty"`
 
-	// ScaleDownDelaySeconds is how long the target must stay below the current
+	// ScaleDownDelaySeconds is how long the target must stay below the desired
 	// size before the pool shrinks. Growth is never delayed.
 	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=0
@@ -69,7 +70,7 @@ type AutoscalingSpec struct {
 }
 
 // CellSpec configures the cell pods.
-// +kubebuilder:validation:XValidation:rule="has(self.profile) == has(oldSelf.profile) && (!has(self.profile) || self.profile == oldSelf.profile)",message="profile is immutable: StatefulSet volumeClaimTemplates cannot change after creation"
+// +kubebuilder:validation:XValidation:rule="has(self.profile) == has(oldSelf.profile) && (!has(self.profile) || self.profile == oldSelf.profile)",message="profile is immutable: existing cells keep their volumes"
 type CellSpec struct {
 	// Image is the cell container image.
 	// +kubebuilder:validation:MinLength=1
@@ -92,16 +93,16 @@ type CellSpec struct {
 	// +optional
 	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 
-	// Env adds environment variables to the cell container (LAUNCH_URL, TZ, CHROME_FLAGS, ...).
-	// An entry replaces an operator default of the same name. POD_NAME and
-	// SUBFOLDER are reserved because the gateway depends on them; CHROME_SANDBOX
-	// is set through ChromeSandbox. A literal value must not be empty (the
-	// image's init drops empty variables and Chrome then fails to start), except
-	// for CHROME_FLAGS.
+	// Env adds environment variables to the cell container (LAUNCH_URL, TZ,
+	// CHROME_FLAGS, ...). An entry replaces an operator default of the same name
+	// (PUID, PGID). Names the platform owns are rejected: the operator sets them,
+	// or the gateway, probes, Service and NetworkPolicy depend on their fixed
+	// values. A valueFrom entry names exactly one source and no literal value.
 	// +listType=map
 	// +listMapKey=name
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX']))",message="POD_NAME, SUBFOLDER and CHROME_SANDBOX are set by the operator; use chromeSandbox for the sandbox"
-	// +kubebuilder:validation:XValidation:rule="self.all(e, has(e.valueFrom) || e.name == 'CHROME_FLAGS' || (has(e.value) && e.value != ''))",message="env entries need a non-empty value or a valueFrom; only CHROME_FLAGS may be empty"
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX', 'CHROME_EPHEMERAL_PROFILE', 'CHROME_PROFILE_DIR', 'CDP_PORT', 'CDP_PROXY_PORT', 'CUSTOM_PORT', 'CUSTOM_HTTPS_PORT']))",message="POD_NAME, SUBFOLDER, CHROME_SANDBOX, CHROME_EPHEMERAL_PROFILE, CHROME_PROFILE_DIR, CDP_PORT, CDP_PROXY_PORT, CUSTOM_PORT and CUSTOM_HTTPS_PORT are owned by the platform; use chromeSandbox and profile instead"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || ((!has(e.value) || e.value == '') && [has(e.valueFrom.fieldRef), has(e.valueFrom.resourceFieldRef), has(e.valueFrom.configMapKeyRef), has(e.valueFrom.secretKeyRef), has(e.valueFrom.fileKeyRef)].exists_one(s, s)))",message="a valueFrom entry needs exactly one source and no value"
 	// +optional
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
@@ -120,10 +121,11 @@ type CellSpec struct {
 	// +optional
 	ShmSize *resource.Quantity `json:"shmSize,omitempty"`
 
-	// Profile gives every cell a PersistentVolumeClaim at /config and makes the
-	// gateway keep the cell (and its profile) when a session ends. Unset, /config
-	// is an emptyDir and the gateway deletes the pod after each session, so every
-	// session starts from a clean profile. Immutable.
+	// Profile gives every cell a PersistentVolumeClaim config-<cell> at /config.
+	// The claim outlives the cell and the pool, so a cell recreated after a
+	// session (or a pool recreated under the same name) gets its profile back.
+	// The operator never deletes these claims. Unset, /config is an emptyDir
+	// and the profile is wiped before every browser start. Immutable.
 	// +optional
 	Profile *ProfileSpec `json:"profile,omitempty"`
 
@@ -143,8 +145,9 @@ type CellSpec struct {
 
 // ProfileSpec configures the per-cell profile volume.
 type ProfileSpec struct {
-	// Size of each cell's PersistentVolumeClaim.
+	// Size of each cell's PersistentVolumeClaim. Must be positive.
 	// +kubebuilder:default="5Gi"
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self > 0 : quantity(self).isGreaterThan(quantity('0'))",message="size must be positive"
 	// +optional
 	Size *resource.Quantity `json:"size,omitempty"`
 
@@ -153,27 +156,29 @@ type ProfileSpec struct {
 	StorageClassName *string `json:"storageClassName,omitempty"`
 }
 
-// BrowserPoolStatus defines the observed state of a BrowserPool.
+// BrowserPoolStatus defines the observed state of a BrowserPool. The counts
+// are always serialized, zero included.
 type BrowserPoolStatus struct {
-	// DesiredReplicas is the pool size the operator is converging to.
+	// DesiredReplicas is the pool size the operator converges to: the target,
+	// held up while a scale-down waits out its delay.
 	// +optional
-	DesiredReplicas int32 `json:"desiredReplicas,omitempty"`
+	DesiredReplicas int32 `json:"desiredReplicas"`
 
 	// Replicas is the number of cell pods that exist and are not terminating.
 	// +optional
-	Replicas int32 `json:"replicas,omitempty"`
+	Replicas int32 `json:"replicas"`
 
 	// ReadyReplicas is the number of cells whose CDP endpoint answers.
 	// +optional
-	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+	ReadyReplicas int32 `json:"readyReplicas"`
 
 	// IdleReplicas is the number of cells a session can lease right now.
 	// +optional
-	IdleReplicas int32 `json:"idleReplicas,omitempty"`
+	IdleReplicas int32 `json:"idleReplicas"`
 
 	// LeasedReplicas is the number of cells held by a session.
 	// +optional
-	LeasedReplicas int32 `json:"leasedReplicas,omitempty"`
+	LeasedReplicas int32 `json:"leasedReplicas"`
 
 	// Selector is the label selector of the pool's cells, for the scale subresource.
 	// +optional
@@ -191,11 +196,12 @@ type BrowserPoolStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// PendingScaleDown records a target below the current size.
+// PendingScaleDown records a target below the desired size.
 type PendingScaleDown struct {
-	// Since is when the target first dropped below the current size.
+	// Since is when the target first dropped below the desired size.
+	// Microsecond precision keeps a short delay from expiring early.
 	// +required
-	Since metav1.Time `json:"since"`
+	Since metav1.MicroTime `json:"since"`
 
 	// Replicas is the highest target seen since then. Once the delay elapses the
 	// pool shrinks to it, so a brief dip in demand cannot shrink it further.
@@ -212,7 +218,7 @@ type PendingScaleDown struct {
 // +kubebuilder:printcolumn:name="Leased",type=integer,JSONPath=`.status.leasedReplicas`
 // +kubebuilder:printcolumn:name="Idle",type=integer,JSONPath=`.status.idleReplicas`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="name must be a DNS-1035 label of at most 52 characters: it names the StatefulSet, its pods and the headless Service"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="name must be a DNS-1035 label of at most 52 characters: it names the headless Service, the cells and their profile claims"
 
 // BrowserPool is a pool of browser cells that sessions lease through the gateway.
 type BrowserPool struct {

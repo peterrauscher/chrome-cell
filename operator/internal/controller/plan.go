@@ -1,9 +1,9 @@
 package controller
 
 import (
+	"slices"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -11,102 +11,128 @@ import (
 	chromecellv1alpha1 "github.com/peterrauscher/chrome-cell/operator/api/v1alpha1"
 )
 
+// deleteReason says why the plan deletes a cell; it picks the event.
+type deleteReason int
+
+const (
+	// deleteFinished removes a pod in a terminal phase so it can be recreated.
+	deleteFinished deleteReason = iota
+	// deleteScaleDown removes a cell the pool no longer needs.
+	deleteScaleDown
+	// deleteRollout removes an outdated cell so it is recreated from the
+	// current template.
+	deleteRollout
+)
+
+// deletion is a conditional delete of a pod observed without a lease. The
+// delete carries the observed uid and resourceVersion, so it loses against any
+// lease the gateway wrote since.
+type deletion struct {
+	Pod    *corev1.Pod
+	Reason deleteReason
+}
+
 // poolPlan is everything one reconcile should do to a pool, decided from
-// observed state alone. Every pod write it asks for is a compare-and-swap, so a
-// plan computed from a stale cache can lose a race but never break the lease
-// contract.
+// observed state alone.
 type poolPlan struct {
 	// Counts summarises the observed cells for status.
 	Counts cellCounts
-	// Target is the size the pool converges to (status.desiredReplicas).
+	// Target is the size the pool's spec and leases ask for right now.
 	Target int32
-	// Goal is the size this reconcile shrinks towards; it lags Target while
-	// the scale-down delay runs.
-	Goal int32
-	// Replicas is the StatefulSet size to apply now. It only drops below the
-	// current size past cells that are already removable.
-	Replicas int32
+	// Desired is the size the pool converges to: Target, held up while a
+	// scale-down waits out its delay (status.desiredReplicas).
+	Desired int32
 	// ScaleDown is the pending scale-down to persist in status.
 	ScaleDown *chromecellv1alpha1.PendingScaleDown
 	// RequeueAfter wakes the pool when the scale-down delay elapses.
 	RequeueAfter time.Duration
-	// BlockedBy names the leased trailing cell that stops the shrink.
-	BlockedBy string
-	// Drain lists trailing cells to mark draining, highest ordinal first.
-	// Apply them in order and stop at the first lost race.
-	Drain []*corev1.Pod
-	// Undrain lists draining cells the pool needs again.
-	Undrain []*corev1.Pod
-	Rollout rolloutPlan
+	// Create lists the ordinals to create, lowest first.
+	Create []int32
+	// Delete lists the conditional deletes to issue.
+	Delete  []deletion
+	Rollout rolloutStatus
 }
 
-// rolloutPlan replaces outdated cells one at a time.
-type rolloutPlan struct {
-	// Known is false until the StatefulSet controller has observed the
-	// current template; without it a cell's revision cannot be judged.
-	Known    bool
-	Revision string
-	// Outdated counts kept cells that run an older revision.
+// rolloutStatus explains the rollout for the UpToDate condition.
+type rolloutStatus struct {
+	// Outdated counts live cells created from an older template.
 	Outdated int32
-	// Drain is the outdated cell to drain this round.
-	Drain *corev1.Pod
-	// Delete is the drained outdated cell to delete this round.
-	Delete *corev1.Pod
-	// WaitingFor names a cell that must be running and ready before the next
-	// replacement starts.
+	// Replacing names the outdated cell deleted this round.
+	Replacing string
+	// WaitingFor names a cell that blocks the next replacement: missing,
+	// terminating, or on the current template but not ready.
 	WaitingFor string
 	// Leased names one outdated cell that waits for its session to end.
 	Leased string
 }
 
-// planPool decides the pool's size and the pod writes for this reconcile. sts
-// is nil before the StatefulSet exists.
-func planPool(pool *chromecellv1alpha1.BrowserPool, sts *appsv1.StatefulSet, c cells, now time.Time) poolPlan {
+// planPool decides the pool's size and the pod writes for this reconcile.
+// hash identifies the current pod template.
+func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now time.Time) poolPlan {
 	var p poolPlan
 	p.Counts = countCells(c)
 	p.Target = targetSize(&pool.Spec, p.Counts.leased)
+	p.Desired, p.ScaleDown, p.RequeueAfter = stabilize(&pool.Spec, pool.Status.DesiredReplicas,
+		pool.Status.ScaleDown, p.Target, now)
 
-	current := p.Target
-	if sts != nil {
-		current = ptr.Deref(sts.Spec.Replicas, 1)
-	}
+	ordinals := c.ordinals()
 
-	p.Goal = p.Target
-	if p.Target < current {
-		p.Goal, p.ScaleDown, p.RequeueAfter = stabilize(&pool.Spec, pool.Status.ScaleDown, p.Target, current, now)
-	}
-
-	// floor is the lowest ordinal being removed: cells below it are kept.
-	floor := max(p.Goal, current)
-	p.Replicas = floor
-	for ordinal := current - 1; ordinal >= p.Goal; ordinal-- {
+	// A pod in a terminal phase never runs again. Delete it (unless a session
+	// still holds it; the gateway reaps that lease) and recreate its ordinal.
+	var live int32
+	finished := map[int32]bool{}
+	for _, ordinal := range ordinals {
 		pod := c[ordinal]
-		if !isRemovable(pod) {
-			if isLeased(pod) {
-				p.BlockedBy = pod.Name
-				break
-			}
-			p.Drain = append(p.Drain, pod)
+		if isTerminating(pod) {
+			continue
 		}
-		floor = ordinal
-		if len(p.Drain) == 0 {
-			p.Replicas = ordinal
+		if isFinished(pod) && !isLeased(pod) {
+			p.Delete = append(p.Delete, deletion{Pod: pod, Reason: deleteFinished})
+			finished[ordinal] = true
+			continue
 		}
-	}
-	if p.ScaleDown != nil && p.Replicas <= p.ScaleDown.Replicas {
-		p.ScaleDown = nil
+		live++
 	}
 
-	p.Rollout = planRollout(pool.Name, sts, c, floor)
-	if p.Rollout.Known {
-		// Without a known revision a draining cell below the floor may be a
-		// replacement in progress; leave it until the revision is known.
-		for ordinal := range floor {
-			pod := c[ordinal]
-			if pod != nil && !isTerminating(pod) && isDraining(pod) && pod != p.Rollout.Delete {
-				p.Undrain = append(p.Undrain, pod)
+	// waiting names a missing ordinal that cannot be created yet.
+	var waiting string
+	switch {
+	case live < p.Desired:
+		// Fill the lowest ordinals that are not live. An ordinal whose old
+		// pod is still terminating waits for it, so a persistent cell gets its
+		// own profile back instead of a new ordinal taking its place.
+		need := p.Desired - live
+		for ordinal := int32(0); need > 0; ordinal++ {
+			pod, exists := c[ordinal]
+			switch {
+			case !exists:
+				p.Create = append(p.Create, ordinal)
+			case isTerminating(pod) || finished[ordinal]:
+				if waiting == "" {
+					waiting = pod.Name
+				}
+			default:
+				continue
 			}
+			need--
 		}
+	case live > p.Desired:
+		p.Delete = append(p.Delete, scaleDownVictims(c, ordinals, finished, live-p.Desired)...)
+	}
+
+	var next *corev1.Pod
+	p.Rollout, next = planRollout(c, ordinals, finished, hash)
+	if next == nil {
+		// Nothing replaceable now: every outdated cell (if any) is leased.
+		p.Rollout.WaitingFor = ""
+		return p
+	}
+	if p.Rollout.WaitingFor == "" {
+		p.Rollout.WaitingFor = firstBlocker(pool.Name, c, ordinals, &p, waiting)
+	}
+	if p.Rollout.WaitingFor == "" {
+		p.Rollout.Replacing = next.Name
+		p.Delete = append(p.Delete, deletion{Pod: next, Reason: deleteRollout})
 	}
 	return p
 }
@@ -122,18 +148,19 @@ func targetSize(spec *chromecellv1alpha1.BrowserPoolSpec, leased int32) int32 {
 	return min(max(want, ptr.Deref(a.MinReplicas, chromecellv1alpha1.DefaultMinReplicas)), a.MaxReplicas)
 }
 
-// stabilize holds a scale-down until the target has stayed below the current
-// size for scaleDownDelaySeconds, then shrinks to the highest target seen in
-// that window. It returns the goal size, the pending scale-down to persist and
-// how long to wait.
+// stabilize returns the desired size. Growth is immediate. An autoscaled pool
+// shrinks only after the target has stayed below the desired size for
+// scaleDownDelaySeconds, and then to the highest target seen in that window.
+// The window is persisted in status; one recorded in the future (a leader
+// with a skewed clock) or for a larger pool is discarded.
 func stabilize(
 	spec *chromecellv1alpha1.BrowserPoolSpec,
+	desired int32,
 	prev *chromecellv1alpha1.PendingScaleDown,
-	target, current int32,
+	target int32,
 	now time.Time,
 ) (int32, *chromecellv1alpha1.PendingScaleDown, time.Duration) {
-	// A fixed-size pool shrinks as soon as the user asks.
-	if spec.Autoscaling == nil {
+	if spec.Autoscaling == nil || target >= desired {
 		return target, nil, 0
 	}
 	delay := time.Duration(ptr.Deref(spec.Autoscaling.ScaleDownDelaySeconds,
@@ -142,42 +169,58 @@ func stabilize(
 		return target, nil, 0
 	}
 
-	// Status stores whole seconds; truncating keeps the plan equal to what the
-	// next reconcile reads back, so an unchanged status is not patched again.
-	pending := &chromecellv1alpha1.PendingScaleDown{Since: metav1.NewTime(now).Rfc3339Copy(), Replicas: target}
-	// A recorded target at or above the current size belongs to an older
-	// window; the pool has shrunk or grown since.
-	if prev != nil && prev.Replicas < current {
+	// Status keeps microseconds; truncating here keeps the plan equal to what
+	// the next reconcile reads back, so an unchanged status is not patched.
+	pending := &chromecellv1alpha1.PendingScaleDown{
+		Since:    metav1.NewMicroTime(now.Truncate(time.Microsecond)),
+		Replicas: target,
+	}
+	if prev != nil && prev.Replicas < desired && !prev.Since.After(now) {
 		pending.Since = prev.Since
 		pending.Replicas = max(prev.Replicas, target)
 	}
 	if elapsed := now.Sub(pending.Since.Time); elapsed < delay {
-		return current, pending, delay - elapsed
+		return desired, pending, delay - elapsed
 	}
-	return pending.Replicas, pending, 0
+	return pending.Replicas, nil, 0
 }
 
-// planRollout picks the next outdated cell to replace. The StatefulSet uses
-// OnDelete, so a cell moves to the new revision only when deleted. Leased
-// cells are never touched. A new replacement starts only when every kept cell
-// exists and every updated one is ready, so at most one cell is down for the
-// rollout and a broken new revision stops it after the first cell.
-func planRollout(poolName string, sts *appsv1.StatefulSet, c cells, floor int32) rolloutPlan {
-	if sts == nil || sts.Status.ObservedGeneration < sts.Generation || sts.Status.UpdateRevision == "" {
-		return rolloutPlan{}
-	}
-	r := rolloutPlan{Known: true, Revision: sts.Status.UpdateRevision}
-	var next *corev1.Pod
-	// Ascending order, so the highest ordinal wins each pick: high ordinals
-	// are the least likely to be leased next (the gateway allocates lowest first).
-	for ordinal := range floor {
+// scaleDownVictims picks up to n unleased live cells: unready ones first,
+// then idle ones, each from the highest ordinal down. Leased cells are never
+// candidates; with too few candidates the pool simply stays larger.
+func scaleDownVictims(c cells, ordinals []int32, finished map[int32]bool, n int32) []deletion {
+	var unready, idle []deletion
+	for _, ordinal := range slices.Backward(ordinals) {
 		pod := c[ordinal]
-		if pod == nil || isTerminating(pod) {
-			r.WaitingFor = cellName(poolName, ordinal)
+		if isTerminating(pod) || finished[ordinal] || isLeased(pod) {
 			continue
 		}
-		if pod.Labels[appsv1.ControllerRevisionHashLabelKey] == r.Revision {
-			if !isReady(pod) {
+		if isIdle(pod) {
+			idle = append(idle, deletion{Pod: pod, Reason: deleteScaleDown})
+		} else {
+			unready = append(unready, deletion{Pod: pod, Reason: deleteScaleDown})
+		}
+	}
+	victims := append(unready, idle...)
+	return victims[:min(int(n), len(victims))]
+}
+
+// planRollout counts outdated cells and picks the next one to replace:
+// unleased unready ones first, then idle ones, each the highest ordinal.
+// Leased outdated cells are replaced when their session ends, because the
+// release deletes the pod and the recreated one uses the current template.
+func planRollout(c cells, ordinals []int32, finished map[int32]bool, hash string) (rolloutStatus, *corev1.Pod) {
+	var r rolloutStatus
+	var unready, idle *corev1.Pod
+	for _, ordinal := range ordinals {
+		pod := c[ordinal]
+		if isTerminating(pod) || finished[ordinal] {
+			continue
+		}
+		if pod.Labels[chromecellv1alpha1.LabelTemplateHash] == hash {
+			if !isReady(pod) && r.WaitingFor == "" {
+				// A cell on the current template that is not ready may be a
+				// broken template: no further replacement until it is.
 				r.WaitingFor = pod.Name
 			}
 			continue
@@ -186,16 +229,33 @@ func planRollout(poolName string, sts *appsv1.StatefulSet, c cells, floor int32)
 		switch {
 		case isLeased(pod):
 			r.Leased = pod.Name
-		case isDraining(pod):
-			// Drained by an earlier reconcile: finish that replacement first.
-			r.Delete = pod
+		case isReady(pod):
+			idle = pod
 		default:
-			// Idle or unready: replacing it costs no session.
-			next = pod
+			unready = pod
 		}
 	}
-	if r.Delete == nil && r.WaitingFor == "" {
-		r.Drain = next
+	if unready != nil {
+		return r, unready
 	}
-	return r
+	return r, idle
+}
+
+// firstBlocker names a cell that keeps the pool below full strength, so a
+// replacement must wait: one being created or deleted, or still terminating.
+func firstBlocker(poolName string, c cells, ordinals []int32, p *poolPlan, waiting string) string {
+	switch {
+	case waiting != "":
+		return waiting
+	case len(p.Create) > 0:
+		return cellName(poolName, p.Create[0])
+	case len(p.Delete) > 0:
+		return p.Delete[0].Pod.Name
+	}
+	for _, ordinal := range ordinals {
+		if isTerminating(c[ordinal]) {
+			return c[ordinal].Name
+		}
+	}
+	return ""
 }

@@ -151,8 +151,15 @@ make run               # Run locally (uses current kubeconfig context)
 
 Pure planning logic (`plan.go`) has plain `testing` table tests in `plan_test.go`; everything that
 needs an API server uses **Ginkgo + Gomega** on envtest (see `suite_test.go`). envtest runs no
-StatefulSet controller, kubelet or garbage collector: tests create cell pods and set their status
-themselves.
+scheduler, kubelet or garbage collector: unscheduled pods are deleted at once, and tests set pod
+status themselves.
+
+Lint with `GOTOOLCHAIN=go1.26.0 bin/golangci-lint run` when the host Go is 1.27: golangci-lint
+v2.13 cannot read Go 1.27 export data.
+
+Safety rule for any change to the reconciler: the operator deletes a cell only with `uid` +
+`resourceVersion` preconditions on a pod it observed without a lease. Never add a write that
+removes or replaces a cell without that precondition.
 
 ## Deployment Workflow
 

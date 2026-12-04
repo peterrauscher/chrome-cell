@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -9,7 +10,7 @@ import (
 	chromecellv1alpha1 "github.com/peterrauscher/chrome-cell/operator/api/v1alpha1"
 )
 
-// cells maps a StatefulSet ordinal to the pod currently holding it.
+// cells maps an ordinal to the pod currently holding that name.
 type cells map[int32]*corev1.Pod
 
 // indexCells keys a pool's pods by ordinal. Pods whose name is not
@@ -24,9 +25,19 @@ func indexCells(poolName string, pods []corev1.Pod) cells {
 	return byOrdinal
 }
 
+// ordinals returns the occupied ordinals in ascending order.
+func (c cells) ordinals() []int32 {
+	out := make([]int32, 0, len(c))
+	for ordinal := range c {
+		out = append(out, ordinal)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func cellOrdinal(poolName, podName string) (int32, bool) {
 	suffix, ok := strings.CutPrefix(podName, poolName+"-")
-	if !ok {
+	if !ok || suffix == "" || (len(suffix) > 1 && suffix[0] == '0') {
 		return 0, false
 	}
 	ordinal, err := strconv.ParseInt(suffix, 10, 32)
@@ -40,6 +51,7 @@ func cellName(poolName string, ordinal int32) string {
 	return poolName + "-" + strconv.FormatInt(int64(ordinal), 10)
 }
 
+// isTerminating pods are gone for every purpose except holding their name.
 func isTerminating(pod *corev1.Pod) bool {
 	return pod.DeletionTimestamp != nil
 }
@@ -51,8 +63,10 @@ func isLeased(pod *corev1.Pod) bool {
 	return ok
 }
 
-func isDraining(pod *corev1.Pod) bool {
-	return pod.Annotations[chromecellv1alpha1.AnnotationDraining] == chromecellv1alpha1.DrainingTrue
+// isFinished pods never run again: the kubelet does not restart a pod that
+// reached a terminal phase (for example after an eviction).
+func isFinished(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 }
 
 func isReady(pod *corev1.Pod) bool {
@@ -64,19 +78,14 @@ func isReady(pod *corev1.Pod) bool {
 	return false
 }
 
+// isIdle is the contract's definition of a cell a session can lease.
 func isIdle(pod *corev1.Pod) bool {
-	return isReady(pod) && !isTerminating(pod) && !isLeased(pod) && !isDraining(pod)
+	return pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" && isReady(pod) &&
+		!isTerminating(pod) && !isLeased(pod)
 }
 
-// isRemovable reports whether the StatefulSet may drop the pod's ordinal
-// without killing a session: it is already going away, or it is drained and
-// unleased. The gateway never leases a draining pod, so a drained pod stays
-// removable until the operator clears the annotation.
-func isRemovable(pod *corev1.Pod) bool {
-	return pod == nil || isTerminating(pod) || (isDraining(pod) && !isLeased(pod))
-}
-
-// cellCounts summarises the pool for status and autoscaling.
+// cellCounts summarises the pool for status and autoscaling. Terminating
+// pods are not counted.
 type cellCounts struct {
 	replicas, ready, idle, leased int32
 }

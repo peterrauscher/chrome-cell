@@ -180,9 +180,8 @@ func main() {
 	}
 
 	if err := (&controller.BrowserPoolReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Recorder:  mgr.GetEventRecorder(chromecellv1alpha1.ManagedBy),
+		Client:   mgr.GetClient(),
+		Recorder: mgr.GetEventRecorder(chromecellv1alpha1.ManagedBy),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "browserpool")
 		os.Exit(1)

@@ -1,0 +1,18 @@
+# Refuses voluntary evictions (node drains, autoscaler scale-downs) of cells
+# a session holds. The gateway labels a cell leased=true in the same patch that
+# writes the lease and never removes the label: the release deletes the pod.
+# Unhealthy leased cells may still be evicted, so a drain cannot hang on a
+# browser that is dead anyway.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: leased-cells
+  labels:
+    app.kubernetes.io/name: chrome-cell
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chrome-cell
+      chrome-cell.peterrauscher.dev/leased: "true"
+  unhealthyPodEvictionPolicy: AlwaysAllow

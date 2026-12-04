@@ -2,7 +2,7 @@ package controller
 
 import (
 	corev1 "k8s.io/api/core/v1"
-	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
+	"k8s.io/utils/ptr"
 )
 
 // The cell's security posture lives in this file. By default a cell meets the
@@ -24,38 +24,41 @@ var cellCapabilities = []corev1.Capability{
 	"CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE",
 }
 
-func cellPodSecurityContext(chromeSandbox bool) *corev1ac.PodSecurityContextApplyConfiguration {
+func cellPodSecurityContext(chromeSandbox bool) *corev1.PodSecurityContext {
 	seccomp := corev1.SeccompProfileTypeRuntimeDefault
 	if chromeSandbox {
 		seccomp = corev1.SeccompProfileTypeUnconfined
 	}
-	return corev1ac.PodSecurityContext().
-		WithFSGroup(1000).
-		WithSeccompProfile(corev1ac.SeccompProfile().WithType(seccomp))
-}
-
-func cellContainerSecurityContext() *corev1ac.SecurityContextApplyConfiguration {
-	return corev1ac.SecurityContext().
-		WithAllowPrivilegeEscalation(false).
-		WithCapabilities(corev1ac.Capabilities().
-			WithDrop("ALL").
-			WithAdd(cellCapabilities...))
-}
-
-// chromeSandboxEnv states the sandbox setting explicitly so the pod template
-// always shows it. The CRD forbids CHROME_SANDBOX in spec.cell.env.
-func chromeSandboxEnv(chromeSandbox bool) *corev1ac.EnvVarApplyConfiguration {
-	value := "0"
-	if chromeSandbox {
-		value = "1"
+	return &corev1.PodSecurityContext{
+		FSGroup:        ptr.To[int64](1000),
+		SeccompProfile: &corev1.SeccompProfile{Type: seccomp},
 	}
-	return corev1ac.EnvVar().WithName("CHROME_SANDBOX").WithValue(value)
+}
+
+func cellContainerSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: new(false),
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+			Add:  cellCapabilities,
+		},
+	}
+}
+
+// chromeSandboxEnv states the sandbox setting explicitly so the pod always
+// shows it. The CRD forbids CHROME_SANDBOX in spec.cell.env.
+func chromeSandboxEnv(chromeSandbox bool) corev1.EnvVar {
+	return corev1.EnvVar{Name: "CHROME_SANDBOX", Value: boolEnv(chromeSandbox)}
 }
 
 // cellUserEnv sets the in-image user. Pool env entries of the same name win.
-func cellUserEnv() []*corev1ac.EnvVarApplyConfiguration {
-	return []*corev1ac.EnvVarApplyConfiguration{
-		corev1ac.EnvVar().WithName("PUID").WithValue(cellUID),
-		corev1ac.EnvVar().WithName("PGID").WithValue(cellUID),
+func cellUserEnv() []corev1.EnvVar {
+	return []corev1.EnvVar{{Name: "PUID", Value: cellUID}, {Name: "PGID", Value: cellUID}}
+}
+
+func boolEnv(b bool) string {
+	if b {
+		return "1"
 	}
+	return "0"
 }

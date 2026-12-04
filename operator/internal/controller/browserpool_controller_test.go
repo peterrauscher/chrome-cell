@@ -6,12 +6,11 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
@@ -21,9 +20,9 @@ import (
 	chromecellv1alpha1 "github.com/peterrauscher/chrome-cell/operator/api/v1alpha1"
 )
 
-// envtest runs an API server only: no StatefulSet controller, kubelet or
-// garbage collector. Tests create cell pods and set their status themselves,
-// and each test works in its own namespace.
+// envtest runs an API server only: no scheduler, kubelet or garbage
+// collector. Unscheduled pods are deleted at once, and tests set pod status
+// themselves. Each test works in its own namespace.
 var _ = Describe("BrowserPool controller", func() {
 	var (
 		ctx context.Context
@@ -41,7 +40,7 @@ var _ = Describe("BrowserPool controller", func() {
 		Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns},
 		})).To(Succeed())
-		r = &BrowserPoolReconciler{Client: k8sClient, APIReader: k8sClient, Recorder: &events.FakeRecorder{}}
+		r = &BrowserPoolReconciler{Client: k8sClient, Recorder: &events.FakeRecorder{}}
 	})
 
 	newPool := func(name string, spec chromecellv1alpha1.BrowserPoolSpec) *chromecellv1alpha1.BrowserPool {
@@ -55,30 +54,40 @@ var _ = Describe("BrowserPool controller", func() {
 		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
 		return pool
 	}
-	reconcilePool := func(pool *chromecellv1alpha1.BrowserPool) {
-		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
-		Expect(err).NotTo(HaveOccurred())
-	}
 	get := func(obj client.Object, name string) {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, obj)).To(Succeed())
 	}
-	// createCell stands in for the StatefulSet controller and kubelet.
-	createCell := func(pool string, ordinal int32, isReady bool, annotations map[string]string) *corev1.Pod {
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: cellName(pool, ordinal), Namespace: ns,
-				Labels: cellLabels(pool), Annotations: annotations,
-			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: cellContainer, Image: "chrome"}}},
-		}
-		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+	reconcilePool := func(pool *chromecellv1alpha1.BrowserPool) {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
+		Expect(err).NotTo(HaveOccurred())
+		get(pool, pool.Name)
+	}
+	listCells := func(pool string) []corev1.Pod {
+		var pods corev1.PodList
+		Expect(k8sClient.List(ctx, &pods, client.InNamespace(ns), client.MatchingLabels(selectorLabels(pool)))).To(Succeed())
+		return pods.Items
+	}
+	// setStatus stands in for the scheduler and kubelet.
+	setStatus := func(name string, ready bool) {
+		pod := &corev1.Pod{}
+		get(pod, name)
 		status := corev1.ConditionFalse
-		if isReady {
+		if ready {
 			status = corev1.ConditionTrue
 		}
-		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+		pod.Status = corev1.PodStatus{
+			Phase: corev1.PodRunning, PodIP: "10.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
+		}
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-		return pod
+	}
+	lease := func(name string) {
+		pod := &corev1.Pod{}
+		get(pod, name)
+		patched := pod.DeepCopy()
+		patched.Annotations = map[string]string{chromecellv1alpha1.AnnotationLease: `{"id":"` + name + `.n"}`}
+		patched.Labels[chromecellv1alpha1.LabelLeased] = "true"
+		Expect(k8sClient.Patch(ctx, patched, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))).To(Succeed())
 	}
 
 	Context("CRD schema", func() {
@@ -95,6 +104,7 @@ var _ = Describe("BrowserPool controller", func() {
 			Expect(*a.ScaleDownDelaySeconds).To(BeEquivalentTo(60))
 			c := pool.Spec.Cell
 			Expect(c.ImagePullPolicy).To(Equal(corev1.PullIfNotPresent))
+			Expect(c.ChromeSandbox).To(BeFalse())
 			Expect(c.ShmSize.Equal(resource.MustParse("1Gi"))).To(BeTrue())
 			Expect(c.Profile.Size.Equal(resource.MustParse("5Gi"))).To(BeTrue())
 			Expect(c.Resources.Requests.Cpu().Equal(resource.MustParse("500m"))).To(BeTrue())
@@ -103,7 +113,7 @@ var _ = Describe("BrowserPool controller", func() {
 			Expect(c.Resources.Limits.Memory().Equal(resource.MustParse("4Gi"))).To(BeTrue())
 		})
 
-		It("accepts valueFrom env entries and an empty CHROME_FLAGS", func() {
+		It("accepts single-source valueFrom entries and empty literals", func() {
 			createPool("env", chromecellv1alpha1.BrowserPoolSpec{
 				Cell: chromecellv1alpha1.CellSpec{Env: []corev1.EnvVar{
 					{Name: "CHROME_FLAGS", Value: ""},
@@ -114,6 +124,20 @@ var _ = Describe("BrowserPool controller", func() {
 			})
 		})
 
+		twoSources := &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "s"}, Key: "k",
+			},
+		}
+		withEnv := func(env ...corev1.EnvVar) chromecellv1alpha1.BrowserPoolSpec {
+			return chromecellv1alpha1.BrowserPoolSpec{Cell: chromecellv1alpha1.CellSpec{Env: env}}
+		}
+		withProfileSize := func(size string) chromecellv1alpha1.BrowserPoolSpec {
+			return chromecellv1alpha1.BrowserPoolSpec{Cell: chromecellv1alpha1.CellSpec{
+				Profile: &chromecellv1alpha1.ProfileSpec{Size: new(resource.MustParse(size))},
+			}}
+		}
 		DescribeTable("rejects invalid pools",
 			func(name string, spec chromecellv1alpha1.BrowserPoolSpec, message string) {
 				err := k8sClient.Create(ctx, newPool(name, spec))
@@ -123,20 +147,27 @@ var _ = Describe("BrowserPool controller", func() {
 			Entry("minReplicas above maxReplicas", "minmax", chromecellv1alpha1.BrowserPoolSpec{
 				Autoscaling: &chromecellv1alpha1.AutoscalingSpec{MinReplicas: ptr.To[int32](3), MaxReplicas: 2},
 			}, "minReplicas must not exceed maxReplicas"),
-			Entry("operator-owned env", "env", chromecellv1alpha1.BrowserPoolSpec{
-				Cell: chromecellv1alpha1.CellSpec{Env: []corev1.EnvVar{{Name: "SUBFOLDER", Value: "/"}}},
-			}, "POD_NAME, SUBFOLDER and CHROME_SANDBOX are set by the operator"),
-			Entry("sandbox through env", "sandbox", chromecellv1alpha1.BrowserPoolSpec{
-				Cell: chromecellv1alpha1.CellSpec{Env: []corev1.EnvVar{{Name: "CHROME_SANDBOX", Value: "1"}}},
-			}, "use chromeSandbox for the sandbox"),
-			Entry("empty env value", "empty", chromecellv1alpha1.BrowserPoolSpec{
-				Cell: chromecellv1alpha1.CellSpec{Env: []corev1.EnvVar{{Name: "TZ"}}},
-			}, "env entries need a non-empty value or a valueFrom"),
+			Entry("a pool that can never wake", "asleep", chromecellv1alpha1.BrowserPoolSpec{
+				Autoscaling: &chromecellv1alpha1.AutoscalingSpec{MaxReplicas: 2, MinIdle: ptr.To[int32](0)},
+			}, "minReplicas + minIdle must be at least 1"),
+			Entry("a platform-owned env name", "port", withEnv(corev1.EnvVar{Name: "CDP_PROXY_PORT", Value: "9999"}),
+				"are owned by the platform"),
+			Entry("the sandbox through env", "sandbox", withEnv(corev1.EnvVar{Name: "CHROME_SANDBOX", Value: "1"}),
+				"are owned by the platform"),
+			Entry("valueFrom with two sources", "two", withEnv(corev1.EnvVar{Name: "X", ValueFrom: twoSources}),
+				"a valueFrom entry needs exactly one source and no value"),
+			Entry("valueFrom without a source", "none", withEnv(corev1.EnvVar{Name: "X", ValueFrom: &corev1.EnvVarSource{}}),
+				"a valueFrom entry needs exactly one source and no value"),
+			Entry("valueFrom next to a value", "both", withEnv(corev1.EnvVar{Name: "X", Value: "v", ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
+			}}), "a valueFrom entry needs exactly one source and no value"),
+			Entry("a zero profile size", "zero", withProfileSize("0"), "size must be positive"),
+			Entry("a negative profile size", "negative", withProfileSize("-1Gi"), "size must be positive"),
 			Entry("too many replicas", "big", chromecellv1alpha1.BrowserPoolSpec{Replicas: ptr.To[int32](1001)},
 				"spec.replicas"),
-			Entry("name too long for a StatefulSet", strings.Repeat("a", 53), chromecellv1alpha1.BrowserPoolSpec{},
+			Entry("a name too long for its cells", strings.Repeat("a", 53), chromecellv1alpha1.BrowserPoolSpec{},
 				"name must be a DNS-1035 label"),
-			Entry("name starting with a digit", "1pool", chromecellv1alpha1.BrowserPoolSpec{},
+			Entry("a name starting with a digit", "1pool", chromecellv1alpha1.BrowserPoolSpec{},
 				"name must be a DNS-1035 label"),
 		)
 
@@ -161,14 +192,23 @@ var _ = Describe("BrowserPool controller", func() {
 		})
 	})
 
-	Context("children", func() {
-		It("renders the cell contract and re-applies without writes", func() {
+	Context("cells", func() {
+		It("renders the cell contract, reuses profile claims, and makes no writes once converged", func() {
+			existing := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "config-persistent-0", Namespace: ns},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("7Gi")},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, existing)).To(Succeed())
 			pool := createPool("persistent", chromecellv1alpha1.BrowserPoolSpec{
 				Replicas: ptr.To[int32](2),
 				Cell: chromecellv1alpha1.CellSpec{
-					Profile:     &chromecellv1alpha1.ProfileSpec{},
-					Env:         []corev1.EnvVar{{Name: "PUID", Value: "1001"}, {Name: "TZ", Value: "UTC"}},
-					Tolerations: []corev1.Toleration{{Key: "browsers", Operator: corev1.TolerationOpExists}},
+					Profile: &chromecellv1alpha1.ProfileSpec{},
+					Env:     []corev1.EnvVar{{Name: "PUID", Value: "1001"}, {Name: "TZ", Value: "UTC"}},
 				},
 			})
 			reconcilePool(pool)
@@ -177,66 +217,61 @@ var _ = Describe("BrowserPool controller", func() {
 			get(svc, pool.Name)
 			Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
 			Expect(svc.Spec.Selector).To(Equal(selectorLabels(pool.Name)))
-			Expect(svc.OwnerReferences).To(HaveLen(1))
 
-			sts := &appsv1.StatefulSet{}
-			get(sts, pool.Name)
-			Expect(*sts.Spec.Replicas).To(BeEquivalentTo(2))
-			Expect(sts.Spec.UpdateStrategy.Type).To(Equal(appsv1.OnDeleteStatefulSetStrategyType))
-			Expect(sts.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
-			Expect(sts.Spec.VolumeClaimTemplates).To(HaveLen(1))
-			tmpl := sts.Spec.Template
-			Expect(tmpl.Labels).To(Equal(cellLabels(pool.Name)))
-			Expect(tmpl.Annotations).To(HaveKeyWithValue(chromecellv1alpha1.AnnotationOnRelease, chromecellv1alpha1.OnReleaseRetain))
-			Expect(*tmpl.Spec.AutomountServiceAccountToken).To(BeFalse())
-			Expect(*tmpl.Spec.TerminationGracePeriodSeconds).To(BeEquivalentTo(10))
-			Expect(tmpl.Spec.Tolerations).To(HaveLen(1))
-			chrome := tmpl.Spec.Containers[0]
-			Expect(chrome.ReadinessProbe.HTTPGet.Path).To(Equal("/json/version"))
-			Expect(chrome.Resources.Limits.Memory().Equal(resource.MustParse("4Gi"))).To(BeTrue())
+			pods := listCells(pool.Name)
+			Expect(pods).To(HaveLen(2))
+			pod := &corev1.Pod{}
+			get(pod, "persistent-1")
+			Expect(pod.Labels).To(HaveKeyWithValue(chromecellv1alpha1.LabelManagedBy, chromecellv1alpha1.ManagedBy))
+			Expect(pod.Labels).To(HaveKey(chromecellv1alpha1.LabelTemplateHash))
+			Expect(pod.OwnerReferences).To(ConsistOf(HaveField("UID", pool.UID)))
+			Expect(pod.Spec.Hostname).To(Equal("persistent-1"))
+			Expect(pod.Spec.Subdomain).To(Equal(pool.Name))
+			Expect(pod.Spec.Volumes).To(ContainElement(HaveField("PersistentVolumeClaim.ClaimName", "config-persistent-1")))
+			chrome := pod.Spec.Containers[0]
+			Expect(chrome.StartupProbe.PeriodSeconds).To(BeEquivalentTo(1))
+			Expect(chrome.LivenessProbe.HTTPGet.Path).To(Equal("/json/version"))
+			Expect(chrome.SecurityContext.Capabilities.Add).To(Equal(cellCapabilities))
 			envNames := make([]string, 0, len(chrome.Env))
 			for _, e := range chrome.Env {
 				envNames = append(envNames, e.Name+"="+e.Value)
 			}
 			Expect(envNames).To(Equal([]string{
-				"POD_NAME=", "SUBFOLDER=/desktop/$(POD_NAME)/", "CHROME_SANDBOX=0", "PGID=1000", "PUID=1001", "TZ=UTC",
+				"POD_NAME=", "SUBFOLDER=/desktop/$(POD_NAME)/", "CHROME_SANDBOX=0", "CHROME_EPHEMERAL_PROFILE=0",
+				"PGID=1000", "PUID=1001", "TZ=UTC",
 			}))
-			Expect(tmpl.Spec.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
-			Expect(*chrome.SecurityContext.AllowPrivilegeEscalation).To(BeFalse())
-			Expect(chrome.SecurityContext.Capabilities.Drop).To(Equal([]corev1.Capability{"ALL"}))
-			Expect(chrome.SecurityContext.Capabilities.Add).To(Equal(cellCapabilities))
 
+			By("reusing the profile claim that already existed")
+			claim := &corev1.PersistentVolumeClaim{}
+			get(claim, "config-persistent-0")
+			Expect(claim.ResourceVersion).To(Equal(existing.ResourceVersion))
+			get(claim, "config-persistent-1")
+			Expect(claim.OwnerReferences).To(BeEmpty())
+
+			By("writing nothing once converged")
+			// The second pass only reports the cells the first one created.
 			reconcilePool(pool)
-			again := &appsv1.StatefulSet{}
-			get(again, pool.Name)
-			Expect(again.ResourceVersion).To(Equal(sts.ResourceVersion))
-			svcAgain := &corev1.Service{}
-			get(svcAgain, pool.Name)
-			Expect(svcAgain.ResourceVersion).To(Equal(svc.ResourceVersion))
+			Expect(pool.Status.Replicas).To(BeEquivalentTo(2))
+			before := map[string]string{"pool": pool.ResourceVersion, "svc": svc.ResourceVersion}
+			for _, p := range pods {
+				before[p.Name] = p.ResourceVersion
+			}
+			reconcilePool(pool)
+			get(svc, pool.Name)
+			after := map[string]string{"pool": pool.ResourceVersion, "svc": svc.ResourceVersion}
+			for _, p := range listCells(pool.Name) {
+				after[p.Name] = p.ResourceVersion
+			}
+			Expect(after).To(Equal(before))
 		})
 
-		It("gives ephemeral pools an emptyDir profile that the gateway deletes", func() {
+		It("gives ephemeral cells an emptyDir profile that is wiped on every start", func() {
 			pool := createPool("ephemeral", chromecellv1alpha1.BrowserPoolSpec{})
 			reconcilePool(pool)
-			sts := &appsv1.StatefulSet{}
-			get(sts, pool.Name)
-			Expect(sts.Spec.VolumeClaimTemplates).To(BeEmpty())
-			Expect(sts.Spec.Template.Annotations).To(
-				HaveKeyWithValue(chromecellv1alpha1.AnnotationOnRelease, chromecellv1alpha1.OnReleaseDelete))
-			Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("Name", configVolume)))
-		})
-
-		It("runs sandboxed pools unconfined with Chrome's sandbox on", func() {
-			pool := createPool("sandboxed", chromecellv1alpha1.BrowserPoolSpec{
-				Cell: chromecellv1alpha1.CellSpec{ChromeSandbox: true},
-			})
-			reconcilePool(pool)
-			sts := &appsv1.StatefulSet{}
-			get(sts, pool.Name)
-			pod := sts.Spec.Template.Spec
-			Expect(pod.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeUnconfined))
-			Expect(pod.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "CHROME_SANDBOX", Value: "1"}))
-			Expect(*pod.Containers[0].SecurityContext.AllowPrivilegeEscalation).To(BeFalse())
+			pod := &corev1.Pod{}
+			get(pod, "ephemeral-0")
+			Expect(pod.Spec.Volumes).To(ContainElement(And(HaveField("Name", configVolume), HaveField("EmptyDir", Not(BeNil())))))
+			Expect(pod.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "CHROME_EPHEMERAL_PROFILE", Value: "1"}))
 		})
 
 		It("renders cells that Pod Security baseline admits unless sandboxed", func() {
@@ -247,84 +282,72 @@ var _ = Describe("BrowserPool controller", func() {
 				pool := createPool(name, chromecellv1alpha1.BrowserPoolSpec{
 					Cell: chromecellv1alpha1.CellSpec{ChromeSandbox: sandbox},
 				})
-				reconcilePool(pool)
-				sts := &appsv1.StatefulSet{}
-				get(sts, pool.Name)
-				return k8sClient.Create(ctx, &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{Name: cellName(name, 0), Namespace: ns},
-					Spec:       sts.Spec.Template.Spec,
-				}, client.DryRunAll)
+				template, hash, err := cellTemplate(pool)
+				Expect(err).NotTo(HaveOccurred())
+				return k8sClient.Create(ctx, cellPod(pool, &template, hash, 0), client.DryRunAll)
 			}
 			Expect(admit("plain", false)).To(Succeed())
 			Expect(admit("sandboxed", true)).To(MatchError(ContainSubstring("violates PodSecurity")))
 		})
-	})
 
-	Context("cells", func() {
-		It("loses the drain race against a concurrent lease", func() {
-			pod := createCell("race", 0, true, nil)
-			stale := pod.DeepCopy()
-
-			leased := pod.DeepCopy()
-			leased.Annotations = map[string]string{chromecellv1alpha1.AnnotationLease: `{"id":"race-0.n"}`}
-			Expect(k8sClient.Update(ctx, leased)).To(Succeed())
-
-			ok, err := r.setDraining(ctx, stale, true)
+		It("tolerates a create for a cell that already exists", func() {
+			pool := createPool("stale", chromecellv1alpha1.BrowserPoolSpec{})
+			reconcilePool(pool)
+			template, hash, err := cellTemplate(pool)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(ok).To(BeFalse())
-			get(pod, pod.Name)
-			Expect(pod.Annotations).NotTo(HaveKey(chromecellv1alpha1.AnnotationDraining))
-			Expect(pod.Annotations).To(HaveKey(chromecellv1alpha1.AnnotationLease))
+			created, err := r.createCell(ctx, pool, &template, hash, 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(created).To(BeFalse())
 		})
 
-		It("drains, then shrinks, and reports a leased tail", func() {
+		It("loses a conditional delete against a concurrent lease and keeps the cell", func() {
+			pool := createPool("race", chromecellv1alpha1.BrowserPoolSpec{})
+			reconcilePool(pool)
+			setStatus("race-0", true)
+			stale := &corev1.Pod{}
+			get(stale, "race-0")
+
+			lease("race-0")
+
+			deleted, err := r.deleteCell(ctx, stale)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(deleted).To(BeFalse())
+			pod := &corev1.Pod{}
+			get(pod, "race-0")
+			Expect(pod.DeletionTimestamp).To(BeNil())
+		})
+
+		It("reports counts, then shrinks past unready and idle cells but never a leased one", func() {
 			pool := createPool("shrink", chromecellv1alpha1.BrowserPoolSpec{Replicas: ptr.To[int32](3)})
 			reconcilePool(pool)
-			createCell(pool.Name, 0, true, map[string]string{chromecellv1alpha1.AnnotationLease: "{}"})
-			createCell(pool.Name, 1, true, nil)
-			createCell(pool.Name, 2, false, nil)
+			setStatus("shrink-0", true)
+			setStatus("shrink-1", true)
+			setStatus("shrink-2", false)
+			lease("shrink-0")
 
 			reconcilePool(pool)
-			get(pool, pool.Name)
-			Expect(pool.Status).To(haveCounts(3, 3, 2, 1, 1))
-			Expect(meta.IsStatusConditionTrue(pool.Status.Conditions, chromecellv1alpha1.ConditionReady)).To(BeFalse())
+			Expect(pool.Status).To(And(
+				HaveField("DesiredReplicas", BeEquivalentTo(3)),
+				HaveField("Replicas", BeEquivalentTo(3)),
+				HaveField("ReadyReplicas", BeEquivalentTo(2)),
+				HaveField("LeasedReplicas", BeEquivalentTo(1)),
+				HaveField("IdleReplicas", BeEquivalentTo(1)),
+			))
 
 			pool.Spec.Replicas = ptr.To[int32](0)
 			Expect(k8sClient.Update(ctx, pool)).To(Succeed())
-
-			By("draining the unleased tail first")
 			reconcilePool(pool)
-			sts := &appsv1.StatefulSet{}
-			get(sts, pool.Name)
-			Expect(*sts.Spec.Replicas).To(BeEquivalentTo(3))
-			for _, name := range []string{"shrink-1", "shrink-2"} {
-				pod := &corev1.Pod{}
-				get(pod, name)
-				Expect(pod.Annotations).To(HaveKeyWithValue(chromecellv1alpha1.AnnotationDraining, "true"))
-			}
+			Expect(listCells(pool.Name)).To(ConsistOf(HaveField("Name", "shrink-0")))
 
-			By("removing drained cells and stopping at the leased one")
+			By("serializing zero counts")
 			reconcilePool(pool)
-			get(sts, pool.Name)
-			Expect(*sts.Spec.Replicas).To(BeEquivalentTo(1))
-			get(pool, pool.Name)
-			blocked := meta.FindStatusCondition(pool.Status.Conditions, chromecellv1alpha1.ConditionScaleDownBlocked)
-			Expect(blocked).NotTo(BeNil())
-			Expect(blocked.Status).To(Equal(metav1.ConditionTrue))
-			Expect(blocked.Reason).To(Equal(chromecellv1alpha1.ReasonCellLeased))
-			Expect(blocked.Message).To(ContainSubstring("shrink-0"))
-			Expect(blocked.ObservedGeneration).To(Equal(pool.Generation))
+			raw := &unstructured.Unstructured{}
+			raw.SetGroupVersionKind(chromecellv1alpha1.GroupVersion.WithKind("BrowserPool"))
+			get(raw, pool.Name)
+			idle, found, err := unstructured.NestedInt64(raw.Object, "status", "idleReplicas")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			Expect(idle).To(BeZero())
 		})
 	})
 })
-
-// haveCounts matches the cell counts in a pool status.
-func haveCounts(desired, replicas, readyCount, leasedCount, idle int32) OmegaMatcher {
-	return And(
-		HaveField("DesiredReplicas", desired),
-		HaveField("Replicas", replicas),
-		HaveField("ReadyReplicas", readyCount),
-		HaveField("LeasedReplicas", leasedCount),
-		HaveField("IdleReplicas", idle),
-	)
-}

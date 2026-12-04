@@ -1,0 +1,2 @@
+# The gateway token; see kustomization.yaml for how to create it.
+gateway-token

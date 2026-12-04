@@ -87,7 +87,7 @@ spec:
                   scaleDownDelaySeconds:
                     default: 60
                     description: |-
-                      ScaleDownDelaySeconds is how long the target must stay below the current
+                      ScaleDownDelaySeconds is how long the target must stay below the desired
                       size before the pool shrinks. Growth is never delayed.
                     format: int32
                     maximum: 86400
@@ -99,6 +99,10 @@ spec:
                 x-kubernetes-validations:
                 - message: minReplicas must not exceed maxReplicas
                   rule: '!has(self.minReplicas) || self.minReplicas <= self.maxReplicas'
+                - message: minReplicas + minIdle must be at least 1, or the pool can
+                    never get a cell to lease
+                  rule: '(has(self.minReplicas) ? self.minReplicas : 0) + (has(self.minIdle)
+                    ? self.minIdle : 1) >= 1'
               cell:
                 description: Cell configures every cell in the pool.
                 properties:
@@ -114,12 +118,11 @@ spec:
                     type: boolean
                   env:
                     description: |-
-                      Env adds environment variables to the cell container (LAUNCH_URL, TZ, CHROME_FLAGS, ...).
-                      An entry replaces an operator default of the same name. POD_NAME and
-                      SUBFOLDER are reserved because the gateway depends on them; CHROME_SANDBOX
-                      is set through ChromeSandbox. A literal value must not be empty (the
-                      image's init drops empty variables and Chrome then fails to start), except
-                      for CHROME_FLAGS.
+                      Env adds environment variables to the cell container (LAUNCH_URL, TZ,
+                      CHROME_FLAGS, ...). An entry replaces an operator default of the same name
+                      (PUID, PGID). Names the platform owns are rejected: the operator sets them,
+                      or the gateway, probes, Service and NetworkPolicy depend on their fixed
+                      values. A valueFrom entry names exactly one source and no literal value.
                     items:
                       description: EnvVar represents an environment variable present
                         in a Container.
@@ -277,18 +280,24 @@ spec:
                       required:
                       - name
                       type: object
+                    maxItems: 100
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
                     x-kubernetes-validations:
-                    - message: POD_NAME, SUBFOLDER and CHROME_SANDBOX are set by the
-                        operator; use chromeSandbox for the sandbox
-                      rule: self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX']))
-                    - message: env entries need a non-empty value or a valueFrom;
-                        only CHROME_FLAGS may be empty
-                      rule: self.all(e, has(e.valueFrom) || e.name == 'CHROME_FLAGS'
-                        || (has(e.value) && e.value != ''))
+                    - message: POD_NAME, SUBFOLDER, CHROME_SANDBOX, CHROME_EPHEMERAL_PROFILE,
+                        CHROME_PROFILE_DIR, CDP_PORT, CDP_PROXY_PORT, CUSTOM_PORT
+                        and CUSTOM_HTTPS_PORT are owned by the platform; use chromeSandbox
+                        and profile instead
+                      rule: self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX',
+                        'CHROME_EPHEMERAL_PROFILE', 'CHROME_PROFILE_DIR', 'CDP_PORT',
+                        'CDP_PROXY_PORT', 'CUSTOM_PORT', 'CUSTOM_HTTPS_PORT']))
+                    - message: a valueFrom entry needs exactly one source and no value
+                      rule: self.all(e, !has(e.valueFrom) || ((!has(e.value) || e.value
+                        == '') && [has(e.valueFrom.fieldRef), has(e.valueFrom.resourceFieldRef),
+                        has(e.valueFrom.configMapKeyRef), has(e.valueFrom.secretKeyRef),
+                        has(e.valueFrom.fileKeyRef)].exists_one(s, s)))
                   image:
                     description: Image is the cell container image.
                     minLength: 1
@@ -328,19 +337,24 @@ spec:
                     type: object
                   profile:
                     description: |-
-                      Profile gives every cell a PersistentVolumeClaim at /config and makes the
-                      gateway keep the cell (and its profile) when a session ends. Unset, /config
-                      is an emptyDir and the gateway deletes the pod after each session, so every
-                      session starts from a clean profile. Immutable.
+                      Profile gives every cell a PersistentVolumeClaim config-<cell> at /config.
+                      The claim outlives the cell and the pool, so a cell recreated after a
+                      session (or a pool recreated under the same name) gets its profile back.
+                      The operator never deletes these claims. Unset, /config is an emptyDir
+                      and the profile is wiped before every browser start. Immutable.
                     properties:
                       size:
                         anyOf:
                         - type: integer
                         - type: string
                         default: 5Gi
-                        description: Size of each cell's PersistentVolumeClaim.
+                        description: Size of each cell's PersistentVolumeClaim. Must
+                          be positive.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: size must be positive
+                          rule: 'type(self) == int ? self > 0 : quantity(self).isGreaterThan(quantity(''0''))'
                       storageClassName:
                         description: StorageClassName for the claims. Unset uses the
                           cluster default.
@@ -470,8 +484,7 @@ spec:
                 - image
                 type: object
                 x-kubernetes-validations:
-                - message: 'profile is immutable: StatefulSet volumeClaimTemplates
-                    cannot change after creation'
+                - message: 'profile is immutable: existing cells keep their volumes'
                   rule: has(self.profile) == has(oldSelf.profile) && (!has(self.profile)
                     || self.profile == oldSelf.profile)
               replicas:
@@ -549,8 +562,9 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               desiredReplicas:
-                description: DesiredReplicas is the pool size the operator is converging
-                  to.
+                description: |-
+                  DesiredReplicas is the pool size the operator converges to: the target,
+                  held up while a scale-down waits out its delay.
                 format: int32
                 type: integer
               idleReplicas:
@@ -584,8 +598,9 @@ spec:
                     format: int32
                     type: integer
                   since:
-                    description: Since is when the target first dropped below the
-                      current size.
+                    description: |-
+                      Since is when the target first dropped below the desired size.
+                      Microsecond precision keeps a short delay from expiring early.
                     format: date-time
                     type: string
                 required:
@@ -602,7 +617,7 @@ spec:
         type: object
         x-kubernetes-validations:
         - message: 'name must be a DNS-1035 label of at most 52 characters: it names
-            the StatefulSet, its pods and the headless Service'
+            the headless Service, the cells and their profile claims'
           rule: self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')
     served: true
     storage: true

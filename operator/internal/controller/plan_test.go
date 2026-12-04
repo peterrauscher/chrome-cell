@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -16,8 +15,8 @@ import (
 var now = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 const (
-	oldRev = "pool-old"
-	newRev = "pool-new"
+	newHash = "new"
+	oldHash = "old"
 )
 
 func fixedPool(replicas int32) *chromecellv1alpha1.BrowserPool {
@@ -27,8 +26,9 @@ func fixedPool(replicas int32) *chromecellv1alpha1.BrowserPool {
 	}
 }
 
-// autoscaledPool scales between 0 and 10 with minIdle 1.
-func autoscaledPool(delaySeconds int32, pending *chromecellv1alpha1.PendingScaleDown) *chromecellv1alpha1.BrowserPool {
+// autoscaledPool scales between 0 and 10 with minIdle 1. desired and pending
+// are the status a previous reconcile left.
+func autoscaledPool(delaySeconds, desired int32, pending *chromecellv1alpha1.PendingScaleDown) *chromecellv1alpha1.BrowserPool {
 	pool := fixedPool(0)
 	pool.Spec.Autoscaling = &chromecellv1alpha1.AutoscalingSpec{
 		MinReplicas:           ptr.To[int32](0),
@@ -36,41 +36,36 @@ func autoscaledPool(delaySeconds int32, pending *chromecellv1alpha1.PendingScale
 		MinIdle:               ptr.To[int32](1),
 		ScaleDownDelaySeconds: new(delaySeconds),
 	}
+	pool.Status.DesiredReplicas = desired
 	pool.Status.ScaleDown = pending
 	return pool
 }
 
 func pending(ago time.Duration, replicas int32) *chromecellv1alpha1.PendingScaleDown {
-	return &chromecellv1alpha1.PendingScaleDown{Since: metav1.NewTime(now.Add(-ago)), Replicas: replicas}
-}
-
-// statefulSet has an observed update revision unless rev is empty.
-func statefulSet(replicas int32, rev string) *appsv1.StatefulSet {
-	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Generation: 1},
-		Spec:       appsv1.StatefulSetSpec{Replicas: new(replicas)},
-		Status:     appsv1.StatefulSetStatus{ObservedGeneration: 1, UpdateRevision: rev},
-	}
+	return &chromecellv1alpha1.PendingScaleDown{Since: metav1.NewMicroTime(now.Add(-ago)), Replicas: replicas}
 }
 
 type cellState int
 
 const (
-	ready cellState = iota
-	unready
+	unready cellState = iota
 	leased
-	draining
 	terminating
 	outdated
+	failed
 )
 
-// cell builds pod <pool>-<ordinal> at newRev; states add to a ready, idle cell.
+// cell builds pod <pool>-<ordinal> on the current template; with no states it
+// is idle.
 func cell(ordinal int32, states ...cellState) *corev1.Pod {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name:        cellName("pool", ordinal),
-		Labels:      map[string]string{appsv1.ControllerRevisionHashLabelKey: newRev},
-		Annotations: map[string]string{},
-	}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        cellName("pool", ordinal),
+			Labels:      map[string]string{chromecellv1alpha1.LabelTemplateHash: newHash},
+			Annotations: map[string]string{},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"},
+	}
 	readiness := corev1.ConditionTrue
 	for _, s := range states {
 		switch s {
@@ -78,79 +73,53 @@ func cell(ordinal int32, states ...cellState) *corev1.Pod {
 			readiness = corev1.ConditionFalse
 		case leased:
 			pod.Annotations[chromecellv1alpha1.AnnotationLease] = `{"id":"x"}`
-		case draining:
-			pod.Annotations[chromecellv1alpha1.AnnotationDraining] = chromecellv1alpha1.DrainingTrue
 		case terminating:
 			pod.DeletionTimestamp = new(metav1.NewTime(now))
 		case outdated:
-			pod.Labels[appsv1.ControllerRevisionHashLabelKey] = oldRev
+			pod.Labels[chromecellv1alpha1.LabelTemplateHash] = oldHash
+		case failed:
+			pod.Status.Phase = corev1.PodFailed
+			readiness = corev1.ConditionFalse
 		}
 	}
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: readiness}}
 	return pod
 }
 
-func idleCells(n int32) []*corev1.Pod {
-	pods := make([]*corev1.Pod, n)
-	for i := range n {
-		pods[i] = cell(i)
+func idleCells(ordinals ...int32) []*corev1.Pod {
+	pods := make([]*corev1.Pod, 0, len(ordinals))
+	for _, o := range ordinals {
+		pods = append(pods, cell(o))
 	}
 	return pods
 }
 
-func with(pods []*corev1.Pod, replace ...*corev1.Pod) []*corev1.Pod {
-	out := append([]*corev1.Pod(nil), pods...)
-	for _, r := range replace {
-		ordinal, _ := cellOrdinal("pool", r.Name)
-		out[ordinal] = r
-	}
-	return out
-}
-
-func without(pods []*corev1.Pod, ordinals ...int32) []*corev1.Pod {
-	out := append([]*corev1.Pod(nil), pods...)
-	for _, o := range ordinals {
-		out[o] = nil
-	}
-	return out
-}
-
-// summary is the comparable shape of a poolPlan.
+// summary is the comparable shape of a poolPlan. Deletes read "<reason>:<cell>".
 type summary struct {
-	Target, Goal, Replicas int32
-	Drain, Undrain         []string
-	BlockedBy              string
-	ScaleDown              *chromecellv1alpha1.PendingScaleDown
-	RequeueAfter           time.Duration
-	RolloutDrain           string
-	RolloutDelete          string
-	WaitingFor             string
-	Outdated               int32
+	Target, Desired int32
+	Create          []int32
+	Delete          []string
+	ScaleDown       *chromecellv1alpha1.PendingScaleDown
+	RequeueAfter    time.Duration
+	Outdated        int32
+	Replacing       string
+	WaitingFor      string
 }
+
+var reasonNames = map[deleteReason]string{deleteFinished: "finished", deleteScaleDown: "scale", deleteRollout: "rollout"}
 
 func summarize(p poolPlan) summary {
-	names := func(pods []*corev1.Pod) []string {
-		if len(pods) == 0 {
-			return nil
-		}
-		out := make([]string, 0, len(pods))
-		for _, pod := range pods {
-			out = append(out, pod.Name)
-		}
-		return out
+	var deletes []string
+	if len(p.Delete) > 0 {
+		deletes = make([]string, 0, len(p.Delete))
 	}
-	name := func(pod *corev1.Pod) string {
-		if pod == nil {
-			return ""
-		}
-		return pod.Name
+	for _, d := range p.Delete {
+		deletes = append(deletes, reasonNames[d.Reason]+":"+d.Pod.Name)
 	}
 	return summary{
-		Target: p.Target, Goal: p.Goal, Replicas: p.Replicas,
-		Drain: names(p.Drain), Undrain: names(p.Undrain),
-		BlockedBy: p.BlockedBy, ScaleDown: p.ScaleDown, RequeueAfter: p.RequeueAfter,
-		RolloutDrain: name(p.Rollout.Drain), RolloutDelete: name(p.Rollout.Delete),
-		WaitingFor: p.Rollout.WaitingFor, Outdated: p.Rollout.Outdated,
+		Target: p.Target, Desired: p.Desired, Create: p.Create, Delete: deletes,
+		ScaleDown: p.ScaleDown, RequeueAfter: p.RequeueAfter,
+		Outdated: p.Rollout.Outdated, Replacing: p.Rollout.Replacing, WaitingFor: p.Rollout.WaitingFor,
 	}
 }
 
@@ -158,150 +127,120 @@ func TestPlanPool(t *testing.T) {
 	cases := []struct {
 		name string
 		pool *chromecellv1alpha1.BrowserPool
-		sts  *appsv1.StatefulSet
 		pods []*corev1.Pod
 		want summary
 	}{{
-		name: "new pool starts at its target",
+		name: "new pool creates the lowest ordinals",
 		pool: fixedPool(3),
-		want: summary{Target: 3, Goal: 3, Replicas: 3},
+		want: summary{Target: 3, Desired: 3, Create: []int32{0, 1, 2}},
 	}, {
-		name: "scale up is immediate",
-		pool: fixedPool(4), sts: statefulSet(2, newRev), pods: idleCells(2),
-		want: summary{Target: 4, Goal: 4, Replicas: 4, WaitingFor: "pool-3"},
+		name: "sparse ordinals are filled from the lowest gap",
+		pool: fixedPool(4), pods: idleCells(1, 4),
+		want: summary{Target: 4, Desired: 4, Create: []int32{0, 2}},
 	}, {
-		name: "shrink drains the idle tail first",
-		pool: fixedPool(2), sts: statefulSet(4, newRev), pods: idleCells(4),
-		want: summary{Target: 2, Goal: 2, Replicas: 4, Drain: []string{"pool-3", "pool-2"}},
+		name: "an ordinal whose pod is terminating waits instead of being substituted",
+		pool: fixedPool(3), pods: []*corev1.Pod{cell(0), cell(1, terminating, leased), cell(2)},
+		want: summary{Target: 3, Desired: 3},
 	}, {
-		name: "shrink removes a drained tail",
-		pool: fixedPool(2), sts: statefulSet(4, newRev),
-		pods: with(idleCells(4), cell(2, draining), cell(3, draining)),
-		want: summary{Target: 2, Goal: 2, Replicas: 2},
+		name: "terminating pods are not live",
+		pool: fixedPool(2), pods: []*corev1.Pod{cell(0), cell(1), cell(2, terminating)},
+		want: summary{Target: 2, Desired: 2},
 	}, {
-		name: "shrink removes drained cells above a cell still to drain",
-		pool: fixedPool(2), sts: statefulSet(4, newRev), pods: with(idleCells(4), cell(3, draining)),
-		want: summary{Target: 2, Goal: 2, Replicas: 3, Drain: []string{"pool-2"}},
+		name: "scale-down removes unready cells first, then idle ones from the top, never leased ones",
+		pool: fixedPool(2),
+		pods: []*corev1.Pod{cell(0), cell(1, unready), cell(2), cell(3, leased), cell(4)},
+		want: summary{Target: 2, Desired: 2, Delete: []string{"scale:pool-1", "scale:pool-4", "scale:pool-2"}},
 	}, {
-		name: "missing and terminating cells are removable",
-		pool: fixedPool(2), sts: statefulSet(4, newRev), pods: without(with(idleCells(4), cell(2, terminating, leased)), 3),
-		want: summary{Target: 2, Goal: 2, Replicas: 2},
+		name: "a pool with only leased cells above target stays larger",
+		pool: fixedPool(1), pods: []*corev1.Pod{cell(0, leased), cell(1, leased)},
+		want: summary{Target: 1, Desired: 1},
 	}, {
-		name: "leased trailing cell blocks the shrink",
-		pool: fixedPool(2), sts: statefulSet(4, newRev), pods: with(idleCells(4), cell(3, leased)),
-		want: summary{Target: 2, Goal: 2, Replicas: 4, BlockedBy: "pool-3"},
+		name: "an unleased failed pod is deleted and its ordinal waits for it",
+		pool: fixedPool(2), pods: []*corev1.Pod{cell(0, failed), cell(1)},
+		want: summary{Target: 2, Desired: 2, Delete: []string{"finished:pool-0"}},
 	}, {
-		name: "partial shrink stops at a leased cell",
-		pool: fixedPool(1), sts: statefulSet(4, newRev), pods: with(idleCells(4), cell(2, leased)),
-		want: summary{Target: 1, Goal: 1, Replicas: 4, Drain: []string{"pool-3"}, BlockedBy: "pool-2"},
+		name: "a leased failed pod is left to the gateway",
+		pool: fixedPool(2), pods: []*corev1.Pod{cell(0, failed, leased), cell(1)},
+		want: summary{Target: 2, Desired: 2},
 	}, {
-		name: "partial shrink removes the drained tail above a leased cell",
-		pool: fixedPool(1), sts: statefulSet(4, newRev), pods: with(idleCells(4), cell(2, leased), cell(3, draining)),
-		want: summary{Target: 1, Goal: 1, Replicas: 3, BlockedBy: "pool-2"},
-	}, {
-		name: "a leased cell that is also draining blocks and is undrained",
-		pool: fixedPool(2), sts: statefulSet(3, newRev), pods: with(idleCells(3), cell(2, leased, draining)),
-		want: summary{Target: 2, Goal: 2, Replicas: 3, BlockedBy: "pool-2", Undrain: []string{"pool-2"}},
-	}, {
-		name: "draining cells below the target are undrained",
-		pool: fixedPool(4), sts: statefulSet(3, newRev), pods: with(idleCells(3), cell(1, draining), cell(2, draining)),
-		want: summary{Target: 4, Goal: 4, Replicas: 4, Undrain: []string{"pool-1", "pool-2"}, WaitingFor: "pool-3"},
-	}, {
-		name: "draining cells are left alone while the revision is unknown",
-		pool: fixedPool(3), sts: statefulSet(3, ""), pods: with(idleCells(3), cell(1, draining)),
-		want: summary{Target: 3, Goal: 3, Replicas: 3},
+		name: "an empty autoscaled pool wakes through minIdle",
+		pool: autoscaledPool(60, 0, nil),
+		want: summary{Target: 1, Desired: 1, Create: []int32{0}},
 	}, {
 		name: "autoscaled target is leased plus minIdle",
-		pool: autoscaledPool(0, nil), sts: statefulSet(3, newRev), pods: with(idleCells(3), cell(0, leased), cell(1, leased)),
-		want: summary{Target: 3, Goal: 3, Replicas: 3},
+		pool: autoscaledPool(60, 2, nil), pods: []*corev1.Pod{cell(0, leased), cell(1, leased)},
+		want: summary{Target: 3, Desired: 3, Create: []int32{2}},
+	}, {
+		name: "an autoscaled pool without a delay shrinks at once",
+		pool: autoscaledPool(0, 3, nil), pods: idleCells(0, 1, 2),
+		want: summary{Target: 1, Desired: 1, Delete: []string{"scale:pool-2", "scale:pool-1"}},
 	}, {
 		name: "scale-down delay not elapsed holds the size and starts the window",
-		pool: autoscaledPool(60, nil), sts: statefulSet(3, newRev), pods: idleCells(3),
-		want: summary{
-			Target: 1, Goal: 3, Replicas: 3,
-			ScaleDown: pending(0, 1), RequeueAfter: 60 * time.Second,
-		},
+		pool: autoscaledPool(60, 3, nil), pods: idleCells(0, 1, 2),
+		want: summary{Target: 1, Desired: 3, ScaleDown: pending(0, 1), RequeueAfter: 60 * time.Second},
 	}, {
 		name: "scale-down window keeps its start and the highest target",
-		pool: autoscaledPool(60, pending(20*time.Second, 2)), sts: statefulSet(3, newRev), pods: idleCells(3),
+		pool: autoscaledPool(60, 3, pending(20*time.Second, 2)), pods: idleCells(0, 1, 2),
+		want: summary{Target: 1, Desired: 3, ScaleDown: pending(20*time.Second, 2), RequeueAfter: 40 * time.Second},
+	}, {
+		name: "released cells are recreated while the window runs",
+		pool: autoscaledPool(60, 3, pending(10*time.Second, 1)), pods: idleCells(0, 1),
 		want: summary{
-			Target: 1, Goal: 3, Replicas: 3,
-			ScaleDown: pending(20*time.Second, 2), RequeueAfter: 40 * time.Second,
+			Target: 1, Desired: 3, Create: []int32{2},
+			ScaleDown: pending(10*time.Second, 1), RequeueAfter: 50 * time.Second,
 		},
 	}, {
 		name: "scale-down delay elapsed shrinks to the highest target in the window",
-		pool: autoscaledPool(60, pending(61*time.Second, 2)), sts: statefulSet(4, newRev), pods: idleCells(4),
-		want: summary{
-			Target: 1, Goal: 2, Replicas: 4, Drain: []string{"pool-3", "pool-2"},
-			ScaleDown: pending(61*time.Second, 2),
-		},
+		pool: autoscaledPool(60, 4, pending(61*time.Second, 2)), pods: idleCells(0, 1, 2, 3),
+		want: summary{Target: 1, Desired: 2, Delete: []string{"scale:pool-3", "scale:pool-2"}},
 	}, {
-		name: "scale-down window ends once the pool reaches its goal",
-		pool: autoscaledPool(60, pending(61*time.Second, 2)), sts: statefulSet(4, newRev),
-		pods: with(idleCells(4), cell(2, draining), cell(3, draining)),
-		want: summary{Target: 1, Goal: 2, Replicas: 2},
+		name: "a window recorded in the future restarts",
+		pool: autoscaledPool(60, 3, pending(-30*time.Second, 1)), pods: idleCells(0, 1, 2),
+		want: summary{Target: 1, Desired: 3, ScaleDown: pending(0, 1), RequeueAfter: 60 * time.Second},
 	}, {
-		name: "a window recorded for a larger pool is discarded",
-		pool: autoscaledPool(60, pending(61*time.Second, 3)), sts: statefulSet(3, newRev), pods: idleCells(3),
-		want: summary{
-			Target: 1, Goal: 3, Replicas: 3,
-			ScaleDown: pending(0, 1), RequeueAfter: 60 * time.Second,
-		},
+		name: "a window recorded for a larger pool restarts",
+		pool: autoscaledPool(60, 3, pending(61*time.Second, 3)), pods: idleCells(0, 1, 2),
+		want: summary{Target: 1, Desired: 3, ScaleDown: pending(0, 1), RequeueAfter: 60 * time.Second},
 	}, {
-		name: "demand back at the current size cancels the window",
-		pool: autoscaledPool(60, pending(30*time.Second, 1)), sts: statefulSet(2, newRev),
-		pods: with(idleCells(2), cell(0, leased)),
-		want: summary{Target: 2, Goal: 2, Replicas: 2},
+		name: "demand back at the desired size cancels the window",
+		pool: autoscaledPool(60, 2, pending(30*time.Second, 1)), pods: []*corev1.Pod{cell(0, leased), cell(1)},
+		want: summary{Target: 2, Desired: 2},
 	}, {
-		name: "rollout drains the highest idle outdated cell",
-		pool: fixedPool(4), sts: statefulSet(4, newRev),
-		pods: []*corev1.Pod{cell(0, outdated), cell(1, outdated), cell(2, outdated, leased), cell(3)},
-		want: summary{Target: 4, Goal: 4, Replicas: 4, Outdated: 3, RolloutDrain: "pool-1"},
+		name: "rollout replaces one unleased outdated cell, unready first",
+		pool: fixedPool(3), pods: []*corev1.Pod{cell(0, outdated), cell(1, outdated, unready), cell(2, outdated, leased)},
+		want: summary{Target: 3, Desired: 3, Outdated: 3, Replacing: "pool-1", Delete: []string{"rollout:pool-1"}},
 	}, {
-		name: "rollout deletes the drained outdated cell and undrains other ones",
-		pool: fixedPool(3), sts: statefulSet(3, newRev),
-		pods: []*corev1.Pod{cell(0, outdated, draining), cell(1, outdated, draining), cell(2, outdated)},
-		want: summary{Target: 3, Goal: 3, Replicas: 3, Outdated: 3, RolloutDelete: "pool-1", Undrain: []string{"pool-0"}},
+		name: "rollout replaces the highest idle outdated cell",
+		pool: fixedPool(3), pods: []*corev1.Pod{cell(0, outdated), cell(1, outdated), cell(2)},
+		want: summary{Target: 3, Desired: 3, Outdated: 2, Replacing: "pool-1", Delete: []string{"rollout:pool-1"}},
 	}, {
-		name: "rollout waits for an updated cell to become ready",
-		pool: fixedPool(3), sts: statefulSet(3, newRev),
-		pods: []*corev1.Pod{cell(0, outdated), cell(1, unready), cell(2, outdated)},
-		want: summary{Target: 3, Goal: 3, Replicas: 3, Outdated: 2, WaitingFor: "pool-1"},
+		name: "a broken new template stops the rollout after one cell",
+		pool: fixedPool(3), pods: []*corev1.Pod{cell(0, unready), cell(1, outdated), cell(2, outdated)},
+		want: summary{Target: 3, Desired: 3, Outdated: 2, WaitingFor: "pool-0"},
 	}, {
-		name: "rollout waits for a replaced cell to come back",
-		pool: fixedPool(3), sts: statefulSet(3, newRev),
-		pods: []*corev1.Pod{cell(0, outdated), cell(1, terminating), nil},
-		want: summary{Target: 3, Goal: 3, Replicas: 3, Outdated: 1, WaitingFor: "pool-2"},
+		name: "rollout waits for the replaced cell to finish terminating",
+		pool: fixedPool(3), pods: []*corev1.Pod{cell(0, terminating, outdated), cell(1, outdated), cell(2, outdated)},
+		want: summary{Target: 3, Desired: 3, Outdated: 2, WaitingFor: "pool-0"},
 	}, {
-		name: "rollout replaces an unready outdated cell",
-		pool: fixedPool(2), sts: statefulSet(2, newRev),
-		pods: []*corev1.Pod{cell(0), cell(1, outdated, unready)},
-		want: summary{Target: 2, Goal: 2, Replicas: 2, Outdated: 1, RolloutDrain: "pool-1"},
+		name: "rollout waits for a missing cell to be created",
+		pool: fixedPool(3), pods: []*corev1.Pod{cell(0, outdated), cell(1, outdated)},
+		want: summary{Target: 3, Desired: 3, Create: []int32{2}, Outdated: 2, WaitingFor: "pool-2"},
 	}, {
-		name: "rollout never touches leased cells",
-		pool: fixedPool(2), sts: statefulSet(2, newRev),
-		pods: []*corev1.Pod{cell(0, outdated, leased), cell(1, outdated, leased)},
-		want: summary{Target: 2, Goal: 2, Replicas: 2, Outdated: 2},
+		name: "rollout waits while the pool shrinks",
+		pool: fixedPool(1), pods: []*corev1.Pod{cell(0, outdated), cell(1)},
+		want: summary{Target: 1, Desired: 1, Outdated: 1, WaitingFor: "pool-1", Delete: []string{"scale:pool-1"}},
 	}, {
-		name: "rollout ignores cells being removed",
-		pool: fixedPool(1), sts: statefulSet(2, newRev),
-		pods: []*corev1.Pod{cell(0), cell(1, outdated)},
-		want: summary{Target: 1, Goal: 1, Replicas: 2, Drain: []string{"pool-1"}},
-	}, {
-		name: "rollout waits until the StatefulSet controller observed the template",
-		pool: fixedPool(1), sts: func() *appsv1.StatefulSet { s := statefulSet(1, oldRev); s.Generation = 2; return s }(),
-		pods: []*corev1.Pod{cell(0, outdated)},
-		want: summary{Target: 1, Goal: 1, Replicas: 1},
+		name: "rollout leaves leased outdated cells to their sessions",
+		pool: fixedPool(2), pods: []*corev1.Pod{cell(0, outdated, leased), cell(1, outdated, leased)},
+		want: summary{Target: 2, Desired: 2, Outdated: 2},
 	}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pods := make([]corev1.Pod, 0, len(tc.pods))
 			for _, p := range tc.pods {
-				if p != nil {
-					pods = append(pods, *p)
-				}
+				pods = append(pods, *p)
 			}
-			got := summarize(planPool(tc.pool, tc.sts, indexCells("pool", pods), now))
+			got := summarize(planPool(tc.pool, indexCells("pool", pods), newHash, now))
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("plan mismatch\n got: %+v\nwant: %+v", got, tc.want)
 			}
@@ -329,7 +268,6 @@ func TestTargetSize(t *testing.T) {
 		{"autoscaled ignores replicas", autoscaled(0, 10, 2), 3, 5},
 		{"clamped to max", autoscaled(0, 4, 2), 3, 4},
 		{"clamped to min", autoscaled(3, 10, 1), 0, 3},
-		{"scales to zero without minIdle", autoscaled(0, 10, 0), 0, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

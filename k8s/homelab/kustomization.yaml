@@ -1,11 +1,33 @@
 # A single-namespace homelab install: the platform from operator/config/default,
 # five persistent cells, and the gateway on every node at port 30080.
 #
-#   kubectl apply -k k8s/homelab
+# 1. Create the gateway token. The file is git-ignored, and the build fails
+#    while it is missing, so the gateway never runs with a known credential:
 #
-# On a fresh cluster the first apply installs everything except the
-# BrowserPool: kubectl resolves its kind before the CRD it just created is
-# served ("no matches for kind BrowserPool"). Apply a second time.
+#      openssl rand -base64 32 | tr -d '\n' > k8s/homelab/gateway-token
+#
+# 2. Coming from the earlier static install (k8s/base)? Retire its objects
+#    first. Its NetworkPolicy would otherwise keep the desktops open to every
+#    pod, and its NodePort Service holds port 30080. The profile volumes
+#    config-chrome-cell-0 … config-chrome-cell-4 stay and are reused, because
+#    this pool is named chrome-cell.
+#
+#      kubectl -n chrome-cell delete statefulset chrome-cell
+#      kubectl -n chrome-cell delete deployment viewport-gateway
+#      kubectl -n chrome-cell delete service viewport-gateway viewport-gateway-ui \
+#        chrome-cell chrome-cell-cdp \
+#        chrome-cell-0-ui chrome-cell-1-ui chrome-cell-2-ui chrome-cell-3-ui chrome-cell-4-ui
+#      kubectl -n chrome-cell delete networkpolicy chrome-cell
+#      kubectl -n chrome-cell delete configmap chrome-cell
+#      kubectl -n chrome-cell delete secret chrome-cell-ui
+#
+# 3. Apply:
+#
+#      kubectl apply -k k8s/homelab
+#
+#    On a fresh cluster the first apply installs everything except the
+#    BrowserPool: kubectl resolves its kind before the CRD it just created is
+#    served ("no matches for kind BrowserPool"). Apply a second time.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -15,4 +37,13 @@ resources:
 - ../../operator/config/default
 - browserpool.yaml
 - gateway-nodeport.yaml
-- gateway-token.yaml
+
+secretGenerator:
+- name: chrome-cell-gateway
+  files:
+  - token=gateway-token
+
+patches:
+# The base gateway runs without auth when the Secret is absent. Here the
+# Secret is required, so a missing token keeps the gateway from starting.
+- path: gateway-token-required.yaml

@@ -1,6 +1,5 @@
-# Ephemeral cells for agents: every session gets a clean profile (the gateway
-# deletes the cell when the session ends) and the pool grows with demand,
-# keeping two warm idle cells.
+# Ephemeral cells for agents: every session starts from a clean profile, and
+# the pool grows with demand, keeping two warm idle cells.
 apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
 kind: BrowserPool
 metadata:

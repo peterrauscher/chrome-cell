@@ -1,7 +1,9 @@
 # Build the manager binary
 # Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26
 ARG BASE_IMAGE=golang:1.26
-FROM ${BASE_IMAGE} AS builder
+# The builder runs on the build host's platform and cross-compiles for the
+# target, so multi-arch builds never run the Go toolchain under emulation.
+FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -13,8 +15,7 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 # Copy the Go source (.dockerignore keeps only non-test .go files)
 COPY . .
 
-# TARGETARCH has no default, so the binary matches the platform the image is
-# built for (linux/arm64 on Apple Silicon, linux/amd64 elsewhere).
+# BuildKit sets TARGETOS/TARGETARCH to the platform being built.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \

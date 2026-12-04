@@ -1,6 +1,6 @@
 # Persistent cells: each keeps its Chrome profile (logins, cookies) on its own
-# volume across sessions and restarts. The gateway keeps the cell when a
-# session ends and only resets its tabs.
+# volume, config-profiles-<n>. The cell is recreated after every session and
+# mounts the same volume again.
 apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
 kind: BrowserPool
 metadata:

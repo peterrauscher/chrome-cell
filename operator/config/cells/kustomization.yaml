@@ -1,2 +1,3 @@
 resources:
 - network_policy.yaml
+- pod_disruption_budget.yaml
