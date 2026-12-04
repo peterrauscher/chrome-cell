@@ -11,7 +11,7 @@ import { openCellFromButton } from "./open-cell.js";
 
 export function mountSession(root, sessionId, { navigate }) {
   const live = new LiveView(sessionId);
-  let desktop = null; // iframe, created on first use and kept so VNC stays connected
+  let cell = null; // the Cell, for its profile kind; read once
   let cellWatch = null; // follows the cell after the session ended
   let destroyed = false;
 
@@ -26,25 +26,20 @@ export function mountSession(root, sessionId, { navigate }) {
   const releaseButton = h("button", { type: "button", class: "btn btn-danger-quiet" }, "Release session");
   releaseButton.addEventListener("click", release);
 
-  const pageTab = tab("Page", true);
-  const desktopTab = tab("Desktop", false);
-  const desktopNote = h("p", { class: "desktop-note", hidden: true });
-  const desktopHint = h(
+  // Cell-served pages (KasmVNC, the DevTools frontend) are untrusted: Chrome runs without its
+  // sandbox. They open in noopener tabs, never inside this document, so they get a fresh
+  // sessionStorage (no token) and no handle back to the dashboard.
+  const desktopLink = externalLink("Open desktop", "The whole remote browser, in a new tab");
+  const devtoolsLink = externalLink("Open DevTools", "Chrome DevTools for the page in view, in a new tab");
+  // window.open after an await loses the click's user activation in some browsers, so the
+  // DevTools URL is fetched ahead of the click and refreshed whenever the link is about to be used.
+  devtoolsLink.addEventListener("pointerenter", refreshDevtools);
+  devtoolsLink.addEventListener("focus", refreshDevtools);
+  const viewerHint = h(
     "p",
-    { class: "hint" },
-    "The desktop shows the whole browser: file pickers, dialogs, other tabs. The Page view follows the newest tab; switching between existing tabs here does not move it.",
+    { class: "hint viewer-hint" },
+    "The desktop shows what the page view cannot: file pickers, browser menus, other tabs. Input there ignores who is in control, so take control first; the page view does not follow tab switches made there.",
   );
-  const desktopPane = h("div", { class: "desktop-pane", hidden: true }, desktopNote, desktopHint);
-  const viewerBody = h("div", { class: "viewer-body" }, live.element, desktopPane);
-  const devtoolsButton = h(
-    "button",
-    { type: "button", class: "btn btn-small", title: "Chrome DevTools for the page in view, in a new tab" },
-    "Open DevTools",
-  );
-  const devtoolsError = h("span", { class: "control-error", role: "alert", hidden: true });
-  devtoolsButton.addEventListener("click", openDevtools);
-  pageTab.addEventListener("click", () => showDesktop(false));
-  desktopTab.addEventListener("click", () => showDesktop(true));
 
   const pasteArea = h("textarea", {
     id: "paste-text",
@@ -92,12 +87,10 @@ export function mountSession(root, sessionId, { navigate }) {
       h(
         "div",
         { class: "viewer-head" },
-        h("div", { class: "tabs", role: "tablist", "aria-label": "View" }, pageTab, desktopTab),
-        h("span", { class: "spacer" }),
-        devtoolsError,
-        devtoolsButton,
+        viewerHint,
+        h("div", { class: "viewer-actions" }, desktopLink, devtoolsLink),
       ),
-      viewerBody,
+      h("div", { class: "viewer-body" }, live.element),
     ),
     sidebar,
   );
@@ -127,24 +120,25 @@ export function mountSession(root, sessionId, { navigate }) {
       live.setSession(await api.session(sessionId));
     } catch (error) {
       if (error.status === 404) live.onState("ended");
+      return;
+    }
+    refreshDevtools();
+    try {
+      cell = await api.cell(live.session.cell);
+      renderDetails();
+    } catch {
+      // The cell only adds its profile kind; the details render without it.
     }
   }
 
-  /** The window opens inside the click so popup blockers allow it; the URL follows once the
-   * gateway named the page's DevTools frontend. */
-  async function openDevtools() {
-    devtoolsError.hidden = true;
-    const tab = window.open("", "_blank");
+  async function refreshDevtools() {
+    if (!live.session) return;
     try {
       const targets = await api.targets(sessionId);
-      const page = targets.find((target) => target.type === "page" && target.devtoolsFrontendUrl);
-      if (!page) throw new Error("The browser has no open page.");
-      tab.opener = null;
-      tab.location.href = withToken(page.devtoolsFrontendUrl);
+      const target = targets.find((t) => t.type === "page" && t.devtoolsFrontendUrl);
+      setLink(devtoolsLink, target ? withToken(target.devtoolsFrontendUrl) : "", "The browser has no open page.");
     } catch (error) {
-      tab?.close();
-      devtoolsError.textContent = `DevTools: ${error.message}`;
-      devtoolsError.hidden = false;
+      setLink(devtoolsLink, "", `DevTools unavailable: ${error.message}`);
     }
   }
 
@@ -157,9 +151,7 @@ export function mountSession(root, sessionId, { navigate }) {
     releaseButton.disabled = !session;
     document.title = `${session?.cell ?? sessionId} · chrome-cell`;
     pasteButton.disabled = !live.humanDriving;
-    desktopNote.hidden = human || !session;
-    desktopNote.textContent =
-      "The agent is still driving. Take control first, so it waits while you use the desktop.";
+    setLink(desktopLink, session ? withToken(session.desktopUrl) : "", "Waiting for the session…");
     renderDetails();
     renderConnect();
   }
@@ -189,6 +181,7 @@ export function mountSession(root, sessionId, { navigate }) {
           ? `${session.ttlSeconds}s, renewed while an agent is attached or a human holds control here`
           : "none",
       ),
+      ...(cell?.profile ? row("Profile", profileText(cell.profile)) : []),
       ...row("Session ID", h("span", { class: "mono wrap" }, session.id)),
     );
     const entries = Object.entries(session.metadata ?? {});
@@ -271,7 +264,8 @@ export function mountSession(root, sessionId, { navigate }) {
       current = await api.cell(name);
     } catch (error) {
       if (error.status !== 404) throw error;
-      status.textContent = `Cell ${name} no longer exists.`;
+      // Ephemeral pools replace a released cell with a fresh one under the next free name.
+      status.textContent = `Cell ${name} was recycled; its pool brings up a fresh cell under a new name.`;
       return cellWatch.stop();
     }
     if (current.state === "idle") {
@@ -312,7 +306,12 @@ export function mountSession(root, sessionId, { navigate }) {
     const body = h(
       "p",
       {},
-      `Connected agents are disconnected and ${session.cell} is recycled: its browser restarts (in Kubernetes, the pod is replaced). Open tabs are lost; the profile survives only on pools with a persistent profile.`,
+      `Connected agents are disconnected and ${session.cell} is recycled: its browser restarts (in Kubernetes, the pod is replaced) and open tabs are lost. `,
+      cell?.profile === "persistent"
+        ? "Its persistent profile, logins included, is kept."
+        : cell?.profile === "ephemeral"
+          ? "Its profile is wiped."
+          : "The profile survives only on pools with a persistent profile.",
     );
     const confirmed = await confirmAction({
       title: "Release this session?",
@@ -336,22 +335,6 @@ export function mountSession(root, sessionId, { navigate }) {
     live.onState("ended");
   }
 
-  function showDesktop(on) {
-    pageTab.setAttribute("aria-selected", String(!on));
-    desktopTab.setAttribute("aria-selected", String(on));
-    live.element.hidden = on;
-    desktopPane.hidden = !on;
-    if (on && !desktop && live.session) {
-      desktop = h("iframe", {
-        class: "desktop-frame",
-        title: `Desktop of ${live.session.cell}`,
-        src: withToken(live.session.desktopUrl),
-        allow: "clipboard-read; clipboard-write",
-      });
-      desktopPane.append(desktop);
-    }
-  }
-
   return {
     destroy() {
       destroyed = true;
@@ -362,8 +345,37 @@ export function mountSession(root, sessionId, { navigate }) {
   };
 }
 
-function tab(label, selected) {
-  return h("button", { type: "button", role: "tab", class: "tab", "aria-selected": String(selected) }, label);
+/** A link that opens `href` in a new tab with no opener and no referrer; inert until it has a
+ * URL (see setLink). */
+function externalLink(label, title) {
+  return h(
+    "a",
+    {
+      class: "btn btn-small",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      title,
+      "data-title": title,
+      "aria-disabled": "true",
+    },
+    label,
+  );
+}
+
+/** Points an external link at `href`, or disables it with `reason` as its tooltip. */
+function setLink(link, href, reason) {
+  if (href) {
+    if (link.getAttribute("href") !== href) link.setAttribute("href", href);
+    link.removeAttribute("aria-disabled");
+  } else {
+    link.removeAttribute("href");
+    link.setAttribute("aria-disabled", "true");
+  }
+  link.title = href ? link.dataset.title : reason;
+}
+
+function profileText(profile) {
+  return profile === "persistent" ? "persistent: logins outlive sessions" : "ephemeral: wiped on release";
 }
 
 function section(title, content) {

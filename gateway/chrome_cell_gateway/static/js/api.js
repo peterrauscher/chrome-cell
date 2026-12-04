@@ -78,9 +78,9 @@ export function castUrl(id) {
   return url.href;
 }
 
-/** Adds the token as `?token=`. The gateway answers with a redirect to the clean URL and sets a
- * path-scoped cookie: /desktop/ for the KasmVNC iframe, /v1/sessions/{id}/devtools/ for the
- * DevTools frontend, so their own sub-resources and sockets authenticate. */
+/** Adds the token as `?token=` for the desktop and DevTools tabs. The gateway answers with a
+ * redirect to the clean URL and sets a ticket cookie scoped to that one cell or session, so the
+ * page's own sub-resources and sockets authenticate without ever seeing the gateway token. */
 export function withToken(href) {
   const token = getToken();
   if (!token) return href;

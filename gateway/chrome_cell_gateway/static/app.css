@@ -260,6 +260,11 @@ textarea.input {
   color: var(--human-text);
 }
 
+.badge-neutral {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
 .dot {
   flex: none;
   width: 8px;
@@ -475,6 +480,13 @@ textarea.input {
   font-weight: 600;
 }
 
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .card-meta {
   font-size: 13px;
   color: var(--text-2);
@@ -595,36 +607,25 @@ textarea.input {
 
 .viewer-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.viewer-hint {
+  max-width: 72ch;
+}
+
+.viewer-actions {
+  display: flex;
+  flex: none;
   gap: 8px;
 }
 
-.tabs {
-  display: flex;
-  gap: 4px;
-}
-
-.tab {
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-control);
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.tab:hover {
-  color: var(--text);
-}
-
-.tab[aria-selected="true"] {
-  border-color: var(--border);
-  background: var(--surface);
-  color: var(--text);
+/* External links stay inert until they have a URL (see setLink in session.js). */
+.btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .viewer-body {
@@ -697,31 +698,6 @@ textarea.input {
 .live[data-state="ended"] .live-canvas {
   filter: grayscale(1);
   opacity: 0.4;
-}
-
-.desktop-pane {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 8px;
-  min-height: 0;
-}
-
-.desktop-note {
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  background: var(--human-soft);
-  color: var(--human-text);
-  font-size: 13px;
-}
-
-.desktop-frame {
-  flex: 1;
-  width: 100%;
-  min-height: 0;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: var(--stage-bg);
 }
 
 .sidebar {

@@ -281,6 +281,7 @@ export function mountOverview(root, { navigate }) {
     const canvas = h("canvas", { class: "thumb-canvas", "aria-hidden": "true" });
     const note = h("span", { class: "thumb-note" });
     const name = h("span", { class: "card-name mono" });
+    const persistent = profileBadge();
     const badge = h("span", { class: "badge badge-human" }, "Human control");
     const holder = h("span", { class: "card-holder" });
     const age = h("span", { class: "num" });
@@ -291,7 +292,7 @@ export function mountOverview(root, { navigate }) {
       h(
         "div",
         { class: "card-body" },
-        h("div", { class: "card-line" }, name, badge),
+        h("div", { class: "card-line" }, h("span", { class: "card-title" }, name, persistent), badge),
         h("div", { class: "card-line card-meta" }, holder, age),
       ),
     );
@@ -309,6 +310,7 @@ export function mountOverview(root, { navigate }) {
     function update(cell) {
       const session = cell.session;
       name.textContent = cell.name;
+      persistent.hidden = cell.profile !== "persistent";
       element.dataset.lock = session?.lock ?? "unknown";
       badge.hidden = session?.lock !== "human";
       if (!session) {
@@ -341,9 +343,18 @@ export function mountOverview(root, { navigate }) {
 
   function cellChip() {
     const name = h("span", { class: "mono chip-name" });
+    const persistent = profileBadge();
     const state = h("span", { class: "chip-state" });
     const open = h("button", { type: "button", class: "btn btn-small" }, "Open");
-    const element = h("li", { class: "chip" }, h("span", { class: "dot", "aria-hidden": "true" }), name, state, open);
+    const element = h(
+      "li",
+      { class: "chip" },
+      h("span", { class: "dot", "aria-hidden": "true" }),
+      name,
+      persistent,
+      state,
+      open,
+    );
     open.addEventListener("click", () =>
       openCellFromButton(open, name.textContent, navigate, (message) => {
         showNotice(message);
@@ -355,6 +366,7 @@ export function mountOverview(root, { navigate }) {
     function update(cell) {
       element.dataset.state = cell.state;
       name.textContent = cell.name;
+      persistent.hidden = cell.profile !== "persistent";
       state.textContent = STATE_LABELS[cell.state] ?? cell.state;
       open.hidden = cell.state !== "idle";
       open.setAttribute("aria-label", `Open ${cell.name} by hand`);
@@ -377,6 +389,20 @@ function poolSummary(cells) {
   const human = cells.filter((cell) => cell.session?.lock === "human").length;
   if (human) parts.push(`${human} under human control`);
   return parts.join(" · ");
+}
+
+/** Marks a cell whose profile outlives sessions: a human logging in there leaves the login
+ * behind for the next holder. */
+function profileBadge() {
+  return h(
+    "span",
+    {
+      class: "badge badge-neutral",
+      title: "Persistent profile: logins and cookies outlive sessions",
+      hidden: true,
+    },
+    "Persistent",
+  );
 }
 
 function emptyState(title, body, action = null) {
