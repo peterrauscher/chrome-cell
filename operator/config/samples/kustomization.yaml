@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- chrome-cell_v1alpha1_browserpool.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

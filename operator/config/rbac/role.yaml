@@ -1,0 +1,57 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manager-role
+  namespace: chrome-cell
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - chrome-cell.peterrauscher.dev
+  resources:
+  - browserpools
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - chrome-cell.peterrauscher.dev
+  resources:
+  - browserpools/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - chrome-cell.peterrauscher.dev
+  resources:
+  - browserpools/status
+  verbs:
+  - get
+  - patch
+  - update

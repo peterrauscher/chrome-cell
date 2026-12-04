@@ -1,0 +1,27 @@
+# This rule is not used by the project chrome-cell-operator itself.
+# It is provided to allow the cluster admin to help manage permissions for users.
+#
+# Grants full permissions ('*') over chrome-cell.peterrauscher.dev.
+# This role is intended for users authorized to modify roles and bindings within the cluster,
+# enabling them to delegate specific permissions to other users or groups as needed.
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: chrome-cell-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: browserpool-admin-role
+rules:
+- apiGroups:
+  - chrome-cell.peterrauscher.dev
+  resources:
+  - browserpools
+  verbs:
+  - '*'
+- apiGroups:
+  - chrome-cell.peterrauscher.dev
+  resources:
+  - browserpools/status
+  verbs:
+  - get
