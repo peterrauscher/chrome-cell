@@ -85,5 +85,6 @@ def cell_json(cell: Cell, base: PublicBase) -> dict[str, Any]:
         "pool": cell.pool,
         "state": cell.state.value,
         "ready": cell.ready,
+        "profile": cell.profile.value,
         "session": session_json(cell, base) if cell.session is not None else None,
     }

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
+from .closing import CLOSE_SECONDS
 from .errors import (
     CellBusy,
     CellNotFound,
@@ -29,7 +30,7 @@ from .errors import (
     StoreUnavailable,
 )
 from .metrics import Metrics
-from .models import Cell, Lease, LockOwner, cell_of_session
+from .models import Cell, Lease, LockOwner, Profile, cell_of_session
 from .store import CellGone, CellStore, Conflict
 from .store.kubernetes import Backoff
 
@@ -44,6 +45,8 @@ CellPredicate = Callable[[Cell], bool]
 _MAX_CONFLICTS = 8
 # A claim whose outcome is unknown is checked again after these delays (seconds).
 _SETTLE_DELAYS = (0.0, 2.0, 10.0, 30.0)
+# Long enough for every bounded close (closing.CLOSE_SECONDS per side) to finish.
+_CLOSE_WAIT_SECONDS = 3 * CLOSE_SECONDS
 CLOSE_SESSION_ENDED = 1000
 CLOSE_GOING_AWAY = 1001
 UNKNOWN_POOL = "unknown"
@@ -79,7 +82,14 @@ class AcquireRequest:
     lock: LockOwner = LockOwner.AGENT
     metadata: Mapping[str, str] | None = None
 
+    @property
+    def scoped(self) -> bool:
+        return self.pool is not None or self.cell is not None
+
     def matches(self, cell: Cell) -> bool:
+        """Persistent profiles (someone's logins) are only reached by naming pool or cell."""
+        if not self.scoped:
+            return cell.profile is Profile.EPHEMERAL
         return (self.pool is None or cell.pool == self.pool) and (
             self.cell is None or cell.name == self.cell
         )
@@ -89,6 +99,39 @@ class SocketKind(StrEnum):
     AGENT = "agent"  # CDP and devtools sockets
     CAST = "cast"
     DESKTOP = "desktop"
+
+
+@dataclass(frozen=True, slots=True)
+class _Target:
+    """What one release task ends.
+
+    The key carries its purpose: a release by the session's owner never joins a reaper task
+    for the same lease, whose condition (expired, stopped) may not hold.
+    """
+
+    key: tuple[str, str]
+    name: str
+    holds: CellPredicate
+    lease_id: str | None  # None for an unreadable lease annotation
+    reason: ReleaseReason
+
+    @classmethod
+    def ownership(cls, session_id: str, name: str, reason: ReleaseReason) -> _Target:
+        return cls(
+            key=("owner", session_id),
+            name=name,
+            holds=_holds(session_id),
+            lease_id=session_id,
+            reason=reason,
+        )
+
+    def landed(self, cell: Cell, uid: str) -> bool:
+        """`cell` shows a delete of this lease on the pod `uid` went through."""
+        if not cell.terminating or cell.uid != uid:
+            return False
+        if self.lease_id is None:
+            return cell.leased and cell.lease is None
+        return cell.lease is not None and cell.lease.id == self.lease_id
 
 
 @dataclass(slots=True)
@@ -128,7 +171,7 @@ class SessionService:
         self._sockets: dict[str, _Sockets] = {}
         # Close calls in flight, per (cell, owner), so a release can wait for them.
         self._closing: dict[tuple[str, Owner], set[asyncio.Task[None]]] = {}
-        self._releases: dict[str, asyncio.Task[bool]] = {}
+        self._releases: dict[tuple[str, str], asyncio.Task[bool]] = {}
         self._background: set[asyncio.Task[Any]] = set()
         self._reaper: asyncio.Task[None] | None = None
         self._unsubscribe: Callable[[], None] | None = None
@@ -193,6 +236,12 @@ class SessionService:
         except GatewayError as exc:
             result = exc.code
             raise
+        except asyncio.CancelledError:
+            result = "cancelled"
+            raise
+        except BaseException:
+            result = "error"
+            raise
         finally:
             self._metrics.acquired.labels(pool, result).inc()
             self._metrics.acquire_seconds.observe(loop.time() - started)
@@ -209,13 +258,13 @@ class SessionService:
     async def release(self, session_id: str, reason: ReleaseReason) -> None:
         """End the session. Raises SessionNotFound when it already ended.
 
-        A release that cannot finish within `release_wait` keeps going in the background and
-        the caller gets StoreUnavailable.
+        A release that cannot finish within `release_wait`, its first read included, keeps
+        going in the background (if it started) and the caller gets StoreUnavailable.
         """
-        cell = await self.authorize(session_id)
-        task = self._start_release(session_id, cell.name, _holds(session_id), reason)
         try:
             async with asyncio.timeout(self._release_wait):
+                cell = await self.authorize(session_id)
+                task = self._start_release(_Target.ownership(session_id, cell.name, reason))
                 ended = await asyncio.shield(task)
         except TimeoutError:
             raise StoreUnavailable("release still in progress; it continues") from None
@@ -224,7 +273,7 @@ class SessionService:
 
     def release_later(self, session_id: str, reason: ReleaseReason) -> None:
         """End a session this gateway owned, retrying in the background until it is gone."""
-        self._start_release(session_id, _cell_name(session_id), _holds(session_id), reason)
+        self._start_release(_Target.ownership(session_id, _cell_name(session_id), reason))
 
     # Sockets
 
@@ -271,7 +320,9 @@ class SessionService:
             self._revoke(entry, CLOSE_SESSION_ENDED, "session released")
         tasks = self._closing.get((name, owner))
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Every close is bounded on its own; this bound only guards against a socket type
+            # that is not. Kubernetes fences what is left by deleting the pod anyway.
+            await asyncio.wait(tasks, timeout=_CLOSE_WAIT_SECONDS)
 
     # Acquire internals
 
@@ -291,7 +342,13 @@ class SessionService:
                 if request.cell is not None:
                     raise CellBusy(f"cell {request.cell} is not idle")
                 where = f" in pool {request.pool}" if request.pool else ""
-                raise NoCapacity(f"no idle cell{where}")
+                hint = ""
+                if not request.scoped and any(
+                    c.idle and c.profile is Profile.PERSISTENT for c in self._store.cells()
+                ):
+                    hint = "; idle cells with persistent profiles exist, but persistent pools "
+                    hint += "must be requested by name"
+                raise NoCapacity(f"no idle cell{where}{hint}")
             await self._store.wait_for_change(generation, remaining)
 
     def _pool_label(self, pool: str | None) -> str:
@@ -383,10 +440,8 @@ class SessionService:
         await asyncio.wait([write])
         for delay in _SETTLE_DELAYS:
             await asyncio.sleep(delay)
-            name = _cell_name(lease_id)
-            if await self._start_release(
-                lease_id, name, _holds(lease_id), ReleaseReason.DISCONNECT
-            ):
+            target = _Target.ownership(lease_id, _cell_name(lease_id), ReleaseReason.DISCONNECT)
+            if await self._start_release(target):
                 return
             if not write.cancelled() and write.exception() is None:
                 return  # it landed, and someone else has ended it since
@@ -412,39 +467,41 @@ class SessionService:
 
     # Release internals
 
-    def _start_release(
-        self, key: str, name: str, holds: CellPredicate, reason: ReleaseReason
-    ) -> asyncio.Task[bool]:
-        """One release per key at a time; joins the running one."""
-        task = self._releases.get(key)
+    def _start_release(self, target: _Target) -> asyncio.Task[bool]:
+        """One task per target key at a time; a second caller joins the running one."""
+        task = self._releases.get(target.key)
         if task is None:
-            task = asyncio.create_task(self._release_until_done(key, name, holds, reason))
-            self._releases[key] = task
+            task = asyncio.create_task(self._release_until_done(target))
+            self._releases[target.key] = task
             self._track(task)
-            task.add_done_callback(lambda _: self._releases.pop(key, None))
+            task.add_done_callback(lambda _: self._releases.pop(target.key, None))
         return task
 
-    async def _release_until_done(
-        self, key: str, name: str, holds: CellPredicate, reason: ReleaseReason
-    ) -> bool:
+    async def _release_until_done(self, target: _Target) -> bool:
         """Retry until the release lands or the lease is observed gone. True if we ended it."""
         backoff = Backoff()
+        deleting: str | None = None  # uid of the pod a DELETE may have been sent for
         while True:
             try:
-                cell = await self._store.fetch(name)
-                if cell is None or not holds(cell):
+                cell = await self._store.fetch(target.name)
+                if deleting is not None and cell is not None and target.landed(cell, deleting):
+                    # The DELETE went through but its answer was lost.
+                    self._released(cell, target)
+                    return True
+                if cell is None or not target.holds(cell):
                     return False
-                return await self._end(cell, holds, reason)
+                deleting = cell.uid
+                return await self._end(cell, target)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log.warning(
                     "release failed, retrying",
-                    extra={"fields": {"cell": name, "session": key, "error": repr(exc)}},
+                    extra={"fields": {"cell": target.name, "key": target.key, "error": repr(exc)}},
                 )
                 await backoff.sleep()
 
-    async def _end(self, cell: Cell, holds: CellPredicate, reason: ReleaseReason) -> bool:
+    async def _end(self, cell: Cell, target: _Target) -> bool:
         """End the lease on the observed `cell`; False when someone else ended it first."""
         for _ in range(_MAX_CONFLICTS):
             owner = cell.owner
@@ -456,25 +513,28 @@ class SessionService:
                 await self._store.end_lease(cell, close_sockets)
             except Conflict:
                 fresh = await self._store.fetch(cell.name)
-                if fresh is None or not holds(fresh):
+                if fresh is None or not target.holds(fresh):
                     return False
                 cell = fresh
                 continue
             except CellGone:
                 return False
-            self._metrics.released.labels(cell.pool, reason.value).inc()
-            log.info(
-                "session released",
-                extra={
-                    "fields": {
-                        "session": owner[1] if owner else None,
-                        "cell": cell.name,
-                        "reason": reason.value,
-                    }
-                },
-            )
+            self._released(cell, target)
             return True
         raise StoreUnavailable(f"cell {cell.name} kept changing")
+
+    def _released(self, cell: Cell, target: _Target) -> None:
+        self._metrics.released.labels(cell.pool, target.reason.value).inc()
+        log.info(
+            "session released",
+            extra={
+                "fields": {
+                    "session": target.lease_id,
+                    "cell": cell.name,
+                    "reason": target.reason.value,
+                }
+            },
+        )
 
     # Reaper
 
@@ -493,12 +553,22 @@ class SessionService:
         tasks = []
         for cell in self._reapable(now, self._store.cells()):
             if cell.lease is None:
-                key = f"{cell.name}/unreadable/{cell.uid}"
-                holds = _unreadable(cell.uid)
+                target = _Target(
+                    key=("reap", f"{cell.name}/{cell.uid}"),
+                    name=cell.name,
+                    holds=_unreadable(cell.uid),
+                    lease_id=None,
+                    reason=ReleaseReason.EXPIRED,
+                )
             else:
-                key = cell.lease.id
-                holds = self._dead(cell.lease.id)
-            tasks.append(self._start_release(key, cell.name, holds, ReleaseReason.EXPIRED))
+                target = _Target(
+                    key=("reap", cell.lease.id),
+                    name=cell.name,
+                    holds=self._dead(cell.lease.id),
+                    lease_id=cell.lease.id,
+                    reason=ReleaseReason.EXPIRED,
+                )
+            tasks.append(self._start_release(target))
         return tasks
 
     def _reapable(self, now: datetime, cells: Iterable[Cell]) -> list[Cell]:

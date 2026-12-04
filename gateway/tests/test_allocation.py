@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from chrome_cell_gateway.errors import CellBusy, NoCapacity, SessionNotFound
-from chrome_cell_gateway.models import LEASE_ANNOTATION, LEASED_LABEL, POOL_LABEL
+from chrome_cell_gateway.models import LEASE_ANNOTATION, LEASED_LABEL, POOL_LABEL, PROFILE_LABEL
 from chrome_cell_gateway.sessions import AcquireRequest, ReleaseReason, SocketKind
 
 from .conftest import RecordingSocket, eventually, replica
@@ -421,3 +421,15 @@ async def test_failed_disconnect_release_is_retried(kube: FakeKube) -> None:
         a.sessions.release_later(cell.lease.id, ReleaseReason.DISCONNECT)
         await eventually(lambda: kube.terminating("pool-0"), timeout=5)
         assert kube.count("DELETE") == 3
+
+
+async def test_unscoped_acquires_never_land_on_a_persistent_profile(kube: FakeKube) -> None:
+    kube.add_pod("logins-0", pool="logins", labels={PROFILE_LABEL: "persistent"})
+    kube.add_pod("pool-5", labels={PROFILE_LABEL: "ephemeral"})
+    async with replica(kube) as a:
+        first = await a.sessions.acquire(AcquireRequest())
+        assert first.name == "pool-5"
+        with pytest.raises(NoCapacity, match="persistent pools must be requested by name"):
+            await a.sessions.acquire(AcquireRequest())
+        named = await a.sessions.acquire(AcquireRequest(pool="logins"))
+        assert named.name == "logins-0" and named.profile == "persistent"

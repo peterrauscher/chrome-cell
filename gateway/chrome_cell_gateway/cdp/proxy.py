@@ -9,6 +9,7 @@ from collections import deque
 import aiohttp
 from aiohttp import WSMsgType, web
 
+from ..closing import close_within
 from ..models import Cell, LockOwner
 
 log = logging.getLogger(__name__)
@@ -127,14 +128,18 @@ class CdpProxy:
         try:
             await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for pump in pumps:
-                pump.cancel()
-            for result in await asyncio.gather(*pumps, return_exceptions=True):
-                if isinstance(result, Exception):
-                    log.debug("CDP pump ended: %r", result)
-            await self._upstream.close(code=self._upstream_code or 1000)
-            await self._agent.close(code=self._agent_code or 1000, message=self._agent_message)
-            self._finished.set()
+            try:
+                for pump in pumps:
+                    pump.cancel()
+                for result in await asyncio.gather(*pumps, return_exceptions=True):
+                    if isinstance(result, Exception):
+                        log.debug("CDP pump ended: %r", result)
+                await close_within(self._upstream, code=self._upstream_code or 1000)
+                await close_within(
+                    self._agent, code=self._agent_code or 1000, message=self._agent_message
+                )
+            finally:
+                self._finished.set()
 
     async def _agent_to_buffer(self) -> None:
         async for msg in self._agent:

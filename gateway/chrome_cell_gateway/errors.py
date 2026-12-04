@@ -28,6 +28,11 @@ class Unauthorized(GatewayError):
     headers = MappingProxyType({"WWW-Authenticate": "Bearer"})
 
 
+class Forbidden(GatewayError):
+    status = 403
+    code = "forbidden"
+
+
 class SessionNotFound(GatewayError):
     status = 404
     code = "session_not_found"

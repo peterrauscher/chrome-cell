@@ -12,6 +12,7 @@ import aiohttp
 from aiohttp import web
 
 from .cast import CastService
+from .closing import close_within
 from .config import Settings
 from .metrics import Metrics
 from .sessions import CLOSE_GOING_AWAY, SessionService
@@ -24,7 +25,7 @@ from .store import (
     TokenSource,
 )
 from .web import rest, streams
-from .web.auth import auth_middleware, no_referrer
+from .web.auth import auth_middleware, cell_peer_guard, no_referrer
 from .web.errors import error_middleware
 from .web.state import GATEWAY, Gateway, PauseLimits
 
@@ -72,15 +73,20 @@ def create_app(
     pause_limits: PauseLimits | None = None,
     reap_interval: float = 5.0,
 ) -> web.Application:
-    middlewares = [error_middleware]
+    middlewares = [error_middleware, cell_peer_guard]
     if settings.token is not None:
         middlewares.append(auth_middleware(settings.token, settings.public_url))
     app = web.Application(
         middlewares=middlewares,
         client_max_size=1024 * 1024,
-        # Request bodies stay as sent, so the desktop proxy forwards them verbatim with their
-        # Content-Encoding; the JSON API rejects compressed bodies instead.
-        handler_args={"auto_decompress": False},
+        handler_args={
+            # Request bodies stay as sent, so the desktop proxy forwards them verbatim with
+            # their Content-Encoding; the JSON API rejects compressed bodies instead.
+            "auto_decompress": False,
+            # A client that goes away cancels its handler: a waiting acquire must not go on to
+            # claim a cell for nobody. Set here, not in run_app, so tests run the same way.
+            "handler_cancellation": True,
+        },
     )
     app.on_response_prepare.append(no_referrer)
 
@@ -129,7 +135,7 @@ def create_app(
         gateway = app[GATEWAY]
         await asyncio.gather(
             *(
-                ws.close(code=CLOSE_GOING_AWAY, message=b"gateway shutting down")
+                close_within(ws, code=CLOSE_GOING_AWAY, message=b"gateway shutting down")
                 for ws in list(gateway.websockets)
             ),
             return_exceptions=True,

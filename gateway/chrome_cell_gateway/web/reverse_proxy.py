@@ -20,9 +20,10 @@ from yarl import URL
 
 from ..cdp import forwardable_close_code
 from ..cdp.discovery import HEARTBEAT_SECONDS
+from ..closing import close_within
 from ..errors import UpstreamUnavailable
 from ..models import Cell
-from .auth import TOKEN_QUERY, without_token_cookie
+from .auth import TOKEN_QUERY, without_gateway_cookie
 from .views import PublicBase
 
 log = logging.getLogger(__name__)
@@ -57,7 +58,8 @@ _NOT_FORWARDED = _HOP_BY_HOP | {
     "sec-websocket-extensions",
     "sec-websocket-protocol",
 }
-_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=10)
+# No total: responses may stream for long. A cell silent for a minute (headers included) is gone.
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=60)
 _HANDSHAKE_SECONDS = 10
 
 
@@ -80,7 +82,7 @@ def upstream_headers(request: web.Request, base: PublicBase, host: str) -> CIMul
         for k, v in request.headers.items()
         if k.lower() not in _NOT_FORWARDED and k.lower() not in named
     )
-    without_token_cookie(headers)
+    without_gateway_cookie(headers)
     headers["Host"] = host
     headers["X-Forwarded-For"] = request.remote or ""
     headers["X-Forwarded-Proto"] = base.http.scheme
@@ -89,6 +91,8 @@ def upstream_headers(request: web.Request, base: PublicBase, host: str) -> CIMul
 
 
 def _response_headers(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
+    """Hop-by-hop headers go, and so does Set-Cookie: content a cell serves must not be able
+    to plant or overwrite cookies on the gateway's origin."""
     named = {
         token.strip().lower()
         for value in headers.getall("Connection", ())
@@ -97,7 +101,7 @@ def _response_headers(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     return CIMultiDict(
         (k, v)
         for k, v in headers.items()
-        if k.lower() not in _HOP_BY_HOP and k.lower() not in named
+        if k.lower() not in _HOP_BY_HOP and k.lower() not in named and k.lower() != "set-cookie"
     )
 
 
@@ -196,12 +200,16 @@ class WebSocketRelay:
         try:
             await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for task in pumps:
-                task.cancel()
-            await asyncio.gather(*pumps, return_exceptions=True)
-            await self._upstream.close(code=self._upstream_code or 1000)
-            await self._client.close(code=self._client_code or 1000, message=self._client_message)
-            self._finished.set()
+            try:
+                for task in pumps:
+                    task.cancel()
+                await asyncio.gather(*pumps, return_exceptions=True)
+                await close_within(self._upstream, code=self._upstream_code or 1000)
+                await close_within(
+                    self._client, code=self._client_code or 1000, message=self._client_message
+                )
+            finally:
+                self._finished.set()
 
     async def _client_to_upstream(self) -> None:
         async for msg in self._client:

@@ -16,6 +16,8 @@ LEASE_ANNOTATION = "chrome-cell.peterrauscher.dev/lease"
 # Set with the lease so a PodDisruptionBudget can refuse evictions of cells in use.
 LEASED_LABEL = "chrome-cell.peterrauscher.dev/leased"
 POOL_LABEL = "app.kubernetes.io/instance"
+# Set by the operator: whether the cell keeps a profile (logins) across sessions.
+PROFILE_LABEL = "chrome-cell.peterrauscher.dev/profile"
 
 STATIC_POOL = "default"
 HUMAN_LOCK_HOLDER = "human"
@@ -33,6 +35,11 @@ _DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
 class LockOwner(StrEnum):
     AGENT = "agent"
     HUMAN = "human"
+
+
+class Profile(StrEnum):
+    EPHEMERAL = "ephemeral"
+    PERSISTENT = "persistent"
 
 
 class CellState(StrEnum):
@@ -195,6 +202,7 @@ class Cell:
     terminating: bool
     # The pod reached a terminal phase (Failed/Succeeded): its browser will never come back.
     stopped: bool
+    profile: Profile
     # True when the lease annotation exists, even if it failed to parse into `lease`.
     leased: bool
     lease: Lease | None

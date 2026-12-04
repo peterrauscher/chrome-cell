@@ -1,16 +1,18 @@
-"""Static bearer-token auth.
+"""Static bearer-token auth, per-session tickets, and the cell peer guard.
 
-`/v1/**` and the root discovery accept the token as `Authorization: Bearer` or `?token=`.
-Two cookie zones also accept the `chrome_cell_token` cookie, because pages served there load
-sub-resources and open sockets that cannot carry a header: the desktop (`/desktop/`) and a
-session's DevTools frontend (`/v1/sessions/<id>/devtools/`). `?token=` on a page in a zone is
-traded for a cookie scoped to that zone. Because a browser attaches the cookie on its own, a
-cookie-only WebSocket upgrade or unsafe request must come from the gateway's own origin.
+The gateway token is accepted as `Authorization: Bearer` or `?token=` on every route. Two
+zones serve pages that load sub-resources and open sockets that cannot carry a header: a
+cell's desktop (`/desktop/<cell>/`) and a session's DevTools frontend
+(`/v1/sessions/<id>/devtools/`). There, `?token=` on a page is traded for a ticket cookie
+scoped to that zone. The ticket is bound to one session: content one cell serves can use it
+for nothing but that session's own zone. Because a browser attaches cookies on its own, a
+ticket-only WebSocket upgrade or unsafe request must come from the gateway's own origin.
 """
 
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import re
 from http.cookies import SimpleCookie
 
@@ -19,12 +21,15 @@ from aiohttp.typedefs import Handler, Middleware
 from multidict import CIMultiDict
 from yarl import URL
 
-from ..errors import Unauthorized
+from ..errors import Forbidden, Unauthorized
+from ..models import cell_of_session
+from .state import GATEWAY
+from .tickets import TICKET_COOKIE, Ticket, Tickets, Zone
 from .views import PublicBase
 
-TOKEN_COOKIE = "chrome_cell_token"  # noqa: S105 - a name, not a secret
-TOKEN_QUERY = "token"  # noqa: S105
-_COOKIE_ZONE = re.compile(r"^(/desktop/|/v1/sessions/[^/]+/devtools/)")
+TOKEN_QUERY = "token"  # noqa: S105 - a parameter name, not a secret
+TICKET = web.RequestKey("ticket", Ticket)
+_ZONES = re.compile(r"^(?:/desktop/(?P<cell>[^/]+)/|/v1/sessions/(?P<session>[^/]+)/devtools/)")
 _OPEN_PATHS = frozenset({"/", "/healthz", "/readyz", "/metrics"})
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -37,8 +42,32 @@ def is_websocket(request: web.Request) -> bool:
     return request.headers.get("Upgrade", "").lower() == "websocket"
 
 
+@web.middleware
+async def cell_peer_guard(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Refuse requests from cells themselves: a compromised browser must not reach the API.
+
+    Judged on the socket's peer address, never on forwarded headers. Liveness stays open.
+    """
+    if request.path != "/healthz":
+        peer = request.transport.get_extra_info("peername") if request.transport else None
+        if peer and _normalized(peer[0]) in request.app[GATEWAY].store.peer_addresses():
+            raise Forbidden("requests from cells are not accepted")
+    return await handler(request)
+
+
+def _normalized(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
 def auth_middleware(token: str, public_url: URL | None) -> Middleware:
     expected = token.encode()
+    tickets = Tickets(token)
 
     def matches(candidate: str | None) -> bool:
         # compare_digest's time does not depend on where the inputs differ.
@@ -49,39 +78,81 @@ def auth_middleware(token: str, public_url: URL | None) -> Middleware:
         if is_open_path(request.path):
             return await handler(request)
         scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
-        via_header = scheme.lower() == "bearer" and matches(credential.strip())
-        via_query = matches(request.query.get(TOKEN_QUERY))
-        zone = _COOKIE_ZONE.match(request.path)
+        via_token = (scheme.lower() == "bearer" and matches(credential.strip())) or matches(
+            request.query.get(TOKEN_QUERY)
+        )
+        zone = _ZONES.match(request.path)
         if zone is None:
-            if not (via_header or via_query):
+            if not via_token:
                 raise Unauthorized("missing or invalid token")
             return await handler(request)
-        via_cookie = matches(request.cookies.get(TOKEN_COOKIE))
-        if not (via_header or via_query or via_cookie):
-            raise Unauthorized("missing or invalid token")
         base = PublicBase.for_request(request, public_url)
-        if via_query and request.method in ("GET", "HEAD") and not is_websocket(request):
-            raise _cookie_redirect(request, base, token, zone.group(1))
-        cookie_only = not (via_header or via_query)
+        if via_token:
+            if matches(request.query.get(TOKEN_QUERY)) and _is_page_load(request):
+                redirect = _ticket_redirect(request, base, tickets, zone)
+                if redirect is not None:
+                    raise redirect
+            return await handler(request)
+        ticket = _zone_ticket(request, tickets, zone)
+        if ticket is None:
+            raise Unauthorized("missing or invalid token")
         unsafe = is_websocket(request) or request.method not in _SAFE_METHODS
-        if cookie_only and unsafe and request.headers.get("Origin") != base.origin:
+        if unsafe and request.headers.get("Origin") != base.origin:
             raise Unauthorized("a cookie-authenticated request must come from the gateway origin")
+        request[TICKET] = ticket
         return await handler(request)
 
     return middleware
 
 
-def _cookie_redirect(
-    request: web.Request, base: PublicBase, token: str, zone: str
-) -> web.HTTPException:
-    """Trade `?token=` for a cookie scoped to `zone`, and drop the token from the URL."""
-    query = [(k, v) for k, v in request.query.items() if k != TOKEN_QUERY]
+def _is_page_load(request: web.Request) -> bool:
+    return request.method in ("GET", "HEAD") and not is_websocket(request)
+
+
+def _zone_ticket(request: web.Request, tickets: Tickets, zone: re.Match[str]) -> Ticket | None:
+    """The request's ticket, if it is valid for this very zone and its session still is."""
+    raw = request.cookies.get(TICKET_COOKIE)
+    ticket = tickets.verify(raw) if raw else None
+    if ticket is None:
+        return None
+    if zone["cell"] is not None:
+        cell = request.app[GATEWAY].store.get(zone["cell"])
+        valid = (
+            ticket.zone is Zone.DESKTOP
+            and ticket.cell == zone["cell"]
+            and cell is not None
+            and cell.holds(ticket.session)
+        )
+    else:
+        valid = ticket.zone is Zone.DEVTOOLS and ticket.session == zone["session"]
+    return ticket if valid else None
+
+
+def _ticket_redirect(
+    request: web.Request, base: PublicBase, tickets: Tickets, zone: re.Match[str]
+) -> web.HTTPException | None:
+    """Trade `?token=` on a zone page for a ticket scoped to the zone, and drop the token.
+
+    None when there is no session to bind a ticket to; the handler then answers.
+    """
+    if zone["cell"] is not None:
+        cell = request.app[GATEWAY].store.get(zone["cell"])
+        session = cell.session if cell is not None else None
+        if cell is None or session is None:
+            return None
+        ticket = tickets.issue(Zone.DESKTOP, session.id, cell.name)
+    else:
+        name = cell_of_session(zone["session"])
+        if name is None:
+            return None
+        ticket = tickets.issue(Zone.DEVTOOLS, zone["session"], name)
     prefix = base.http.path.rstrip("/")  # PUBLIC_URL may mount the gateway under a path
+    query = [(k, v) for k, v in request.query.items() if k != TOKEN_QUERY]
     location = base.http.with_path(prefix + request.path).with_query(query)
     jar: SimpleCookie = SimpleCookie()
-    jar[TOKEN_COOKIE] = token
-    cookie = jar[TOKEN_COOKIE]
-    cookie["path"] = prefix + zone
+    jar[TICKET_COOKIE] = ticket
+    cookie = jar[TICKET_COOKIE]
+    cookie["path"] = prefix + zone.group(0)
     cookie["httponly"] = True
     cookie["samesite"] = "None" if base.secure else "Lax"
     if base.secure:
@@ -94,14 +165,14 @@ async def no_referrer(_: web.Request, response: web.StreamResponse) -> None:
     response.headers["Referrer-Policy"] = "no-referrer"
 
 
-def without_token_cookie(headers: CIMultiDict[str]) -> None:
-    """Drop the gateway cookie from a `Cookie` header bound for a cell, keep the rest."""
+def without_gateway_cookie(headers: CIMultiDict[str]) -> None:
+    """Drop the ticket from a `Cookie` header bound for a cell, keep the rest."""
     values = headers.popall("Cookie", [])
     kept = [
         part.strip()
         for value in values
         for part in value.split(";")
-        if part.strip() and part.split("=", 1)[0].strip() != TOKEN_COOKIE
+        if part.strip() and part.split("=", 1)[0].strip() != TICKET_COOKIE
     ]
     if kept:
         headers["Cookie"] = "; ".join(kept)

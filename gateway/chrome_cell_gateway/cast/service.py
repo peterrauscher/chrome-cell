@@ -11,6 +11,7 @@ from typing import Any
 import aiohttp
 from aiohttp import WSMsgType, web
 
+from ..closing import close_within
 from ..errors import GatewayError, InvalidRequest
 from ..sessions import SessionService, SocketKind
 from .hub import CastHub, CastViewer, SessionRenderer
@@ -51,7 +52,7 @@ class CastService:
         try:
             await ws.prepare(request)
             if hub.closed:
-                await ws.close(code=1000, message=b"session ended")
+                await close_within(ws, message=b"session ended")
                 return ws
             viewer.start()
             async for msg in ws:

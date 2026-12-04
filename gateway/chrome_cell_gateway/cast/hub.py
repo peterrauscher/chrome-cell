@@ -14,6 +14,7 @@ import aiohttp
 from aiohttp import web
 
 from ..cdp import CdpConnection, CdpError, fetch_json
+from ..closing import close_within
 from ..errors import GatewayError
 from ..models import Cell, LockOwner
 from .input import InvalidInput, key_params, mouse_params
@@ -77,7 +78,7 @@ class CastViewer:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._writer
         if self.ws.prepared:
-            await self.ws.close(code=code, message=message.encode())
+            await close_within(self.ws, code=code, message=message.encode())
 
     async def _write(self) -> None:
         try:
@@ -85,7 +86,7 @@ class CastViewer:
                 await self._wake.wait()
                 self._wake.clear()
                 if self._overflow:
-                    await self.ws.close(code=CLOSE_TOO_SLOW, message=b"viewer too slow")
+                    await close_within(self.ws, code=CLOSE_TOO_SLOW, message=b"viewer too slow")
                     return
                 while self._controls:
                     await self.ws.send_str(self._controls.popleft())

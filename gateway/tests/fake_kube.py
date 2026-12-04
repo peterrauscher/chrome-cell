@@ -103,6 +103,7 @@ class FakeKube:
         ready: bool = True,
         annotations: dict[str, str] | None = None,
         labels: dict[str, str] | None = None,
+        pod_ip: str = "127.0.0.1",
     ) -> dict[str, Any]:
         pod = {
             "kind": "Pod",
@@ -116,7 +117,7 @@ class FakeKube:
             },
             "status": {
                 "phase": "Running",
-                "podIP": "127.0.0.1",
+                "podIP": pod_ip,
                 "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
             },
         }

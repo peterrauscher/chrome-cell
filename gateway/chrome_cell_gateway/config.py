@@ -12,6 +12,7 @@ from pathlib import Path
 
 from yarl import URL
 
+from .models import MAX_TTL_SECONDS
 from .store.selector import LabelSelector
 
 SERVICE_ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
@@ -67,13 +68,15 @@ class Settings:
         return cls(
             listen_host=_str(env, "LISTEN_HOST") or "0.0.0.0",
             listen_port=_int(env, "LISTEN_PORT", 8080, minimum=1, maximum=65535),
-            token=_str(env, "GATEWAY_TOKEN"),
+            token=_token(env),
             public_url=_public_url(env),
             cells=cells,
             kubernetes=None if cells else _kubernetes(env, service_account_dir),
             cell_cdp_port=_int(env, "CELL_CDP_PORT", 9223, minimum=1, maximum=65535),
             cell_vnc_port=_int(env, "CELL_VNC_PORT", 3000, minimum=1, maximum=65535),
-            default_ttl_seconds=_int(env, "DEFAULT_TTL_SECONDS", 300, minimum=0),
+            default_ttl_seconds=_int(
+                env, "DEFAULT_TTL_SECONDS", 300, minimum=0, maximum=MAX_TTL_SECONDS
+            ),
             max_wait_seconds=max_wait,
             connect_wait_seconds=connect_wait,
             log_level=_log_level(env),
@@ -84,6 +87,17 @@ def _str(env: Mapping[str, str], name: str) -> str | None:
     # Compose files commonly pass `VAR=${VAR:-}`, so an empty value means unset.
     value = env.get(name, "").strip()
     return value or None
+
+
+def _token(env: Mapping[str, str]) -> str | None:
+    # Unlike other settings, set-but-empty is an error: a Secret that lost its value must not
+    # silently turn authentication off.
+    if "GATEWAY_TOKEN" not in env:
+        return None
+    token = env["GATEWAY_TOKEN"].strip()
+    if not token:
+        raise ConfigError("GATEWAY_TOKEN is set but empty; unset it to run without auth")
+    return token
 
 
 def _int(

@@ -15,17 +15,19 @@ from ..cdp import (
     rewrite_discovery,
     upstream_ws_url,
 )
+from ..closing import close_within
 from ..errors import (
     CellNotFound,
     CellNotLeased,
     InvalidRequest,
     SessionNotFound,
+    Unauthorized,
     UpstreamUnavailable,
 )
 from ..models import Cell
 from ..sessions import ReleaseReason, SessionSocket, SocketKind
 from . import parsing, reverse_proxy
-from .auth import is_websocket
+from .auth import TICKET, is_websocket
 from .state import GATEWAY, Gateway
 from .views import session_json
 
@@ -62,12 +64,14 @@ async def session_cdp(request: web.Request) -> web.StreamResponse:
 async def session_devtools(request: web.Request) -> web.StreamResponse:
     """Target-level DevTools sockets, plus Chrome's bundled DevTools frontend over HTTP."""
     gateway = _gateway(request)
-    # Everything here reaches the browser, so the session is confirmed by the source of truth.
-    cell = await gateway.sessions.authorize(request.match_info["id"])
+    session_id = request.match_info["id"]
     raw = request.rel_url.raw_path
     path = raw[raw.index("/devtools/") :]
     if is_websocket(request):
+        cell = await gateway.sessions.authorize(session_id)
         return await _proxy_cdp(request, gateway, cell, upstream_ws_url(cell, path))
+    # Static frontend files, a few hundred per load: the cache is enough to find the cell.
+    cell = await gateway.sessions.resolve(session_id)
     url = reverse_proxy.upstream_url(f"http://{cell.cdp_address}", request, path)
     headers = reverse_proxy.upstream_headers(request, gateway.base(request), "localhost")
     return await reverse_proxy.proxy_http(request, gateway.http, url, headers)
@@ -152,6 +156,10 @@ async def desktop(request: web.Request) -> web.StreamResponse:
         raise CellNotFound(f"no cell {name}")
     if cell.session is None:
         raise CellNotLeased(f"cell {name} has no session; acquire it to use its desktop")
+    ticket = request.get(TICKET)
+    if ticket is not None and not cell.holds(ticket.session):
+        # The auth middleware checked the cache; a socket is checked against the source.
+        raise Unauthorized("the ticket's session no longer holds this cell")
     if not cell.vnc_address:
         raise UpstreamUnavailable(f"cell {name} has no address yet")
     base = gateway.base(request)
@@ -179,7 +187,7 @@ async def desktop(request: web.Request) -> web.StreamResponse:
         await _serve(gateway, relay, cell, client, kind=SocketKind.DESKTOP)
         return client
     finally:
-        await upstream.close()
+        await close_within(upstream)
 
 
 async def _proxy_cdp(
@@ -203,7 +211,7 @@ async def _proxy_cdp(
             gateway.metrics.cdp_connections.dec()
         return agent
     finally:
-        await upstream.close()
+        await close_within(upstream)
 
 
 async def _serve(
@@ -221,7 +229,7 @@ async def _serve(
     try:
         gateway.sessions.attach(registered, cell, kind=kind)
     except SessionNotFound:
-        await client.close(code=1000, message=b"session ended")
+        await close_within(client, message=b"session ended")
         return
     log.info("socket attached", extra={"fields": {**fields, "kind": kind.value}})
     try:

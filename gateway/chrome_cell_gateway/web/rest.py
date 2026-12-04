@@ -67,6 +67,9 @@ async def create_session(request: web.Request) -> web.Response:
     acquire = parsing.acquire_from_body(await parsing.json_body(request), gateway.settings)
     base = gateway.base(request)
     cell = await gateway.sessions.acquire(acquire)
+    if cell.lease is not None and (request.transport is None or request.transport.is_closing()):
+        # The client left while the claim was landing: nobody will ever learn this session.
+        gateway.sessions.release_later(cell.lease.id, ReleaseReason.DISCONNECT)
     return web.json_response(session_json(cell, base), status=201)
 
 

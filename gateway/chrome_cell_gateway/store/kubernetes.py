@@ -15,8 +15,17 @@ import logging
 import random
 from typing import Any
 
-from ..models import LEASE_ANNOTATION, LEASED_LABEL, POOL_LABEL, Cell, Lease, cell_of_session
-from .base import CellStore, SocketCloser
+from ..models import (
+    LEASE_ANNOTATION,
+    LEASED_LABEL,
+    POOL_LABEL,
+    PROFILE_LABEL,
+    Cell,
+    Lease,
+    Profile,
+    cell_of_session,
+)
+from .base import CellStore, IPAddress, SocketCloser
 from .kube_api import KubeApi, ResourceExpired
 from .selector import LabelSelector
 
@@ -59,6 +68,7 @@ class KubernetesCellStore(CellStore):
         # Where a watch resumes; advanced as each event is applied, None means relist.
         self._cursor: str | None = None
         self._task: asyncio.Task[None] | None = None
+        self._peers: tuple[int, frozenset[IPAddress]] = (-1, frozenset())
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._reflect(), name="pod-reflector")
@@ -68,6 +78,17 @@ class KubernetesCellStore(CellStore):
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
         await self._api.close()
+
+    def peer_addresses(self) -> frozenset[IPAddress]:
+        generation, peers = self._peers
+        if generation != self.generation:
+            peers = frozenset(
+                ipaddress.ip_address(cell.cdp_address.rsplit(":", 1)[0].strip("[]"))
+                for cell in self._cells.values()
+                if cell.cdp_address
+            )
+            self._peers = (self.generation, peers)
+        return peers
 
     async def fetch(self, name: str) -> Cell | None:
         pod = await self._api.get_pod(name)
@@ -149,6 +170,7 @@ class KubernetesCellStore(CellStore):
     def _to_cell(self, pod: dict[str, Any]) -> Cell:
         meta = pod["metadata"]
         annotations = meta.get("annotations") or {}
+        labels = meta.get("labels") or {}
         status = pod.get("status") or {}
         name = meta["name"]
         ip = status.get("podIP") or ""
@@ -156,17 +178,26 @@ class KubernetesCellStore(CellStore):
         raw_lease = annotations.get(LEASE_ANNOTATION)
         return Cell(
             name=name,
-            pool=(meta.get("labels") or {}).get(POOL_LABEL, ""),
+            pool=labels.get(POOL_LABEL, ""),
             cdp_address=f"{host}:{self._cdp_port}" if host else "",
             vnc_address=f"{host}:{self._vnc_port}" if host else "",
             ready=bool(ip) and status.get("phase") == "Running" and _condition_true(status),
             terminating=meta.get("deletionTimestamp") is not None,
             stopped=status.get("phase") in ("Failed", "Succeeded"),
+            profile=_profile(labels.get(PROFILE_LABEL)),
             leased=raw_lease is not None,
             lease=None if raw_lease is None else _parse_lease(name, raw_lease),
             uid=meta["uid"],
             version=meta["resourceVersion"],
         )
+
+
+def _profile(label: str | None) -> Profile:
+    # No label: an ephemeral cell. Anything unexpected is treated as holding a profile, so an
+    # unscoped acquire never lands on someone's logins by mistake.
+    if label is None or label == Profile.EPHEMERAL:
+        return Profile.EPHEMERAL
+    return Profile.PERSISTENT
 
 
 def _condition_true(status: dict[str, Any]) -> bool:

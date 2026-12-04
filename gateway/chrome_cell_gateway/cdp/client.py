@@ -12,6 +12,7 @@ from typing import Any, Self
 
 import aiohttp
 
+from ..closing import close_within
 from ..models import Cell
 from .discovery import browser_ws_url, connect_ws
 
@@ -80,7 +81,7 @@ class CdpConnection:
             self._pending.pop(message_id, None)
 
     async def close(self) -> None:
-        await self._ws.close()
+        await close_within(self._ws)
         self._reader.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self._reader

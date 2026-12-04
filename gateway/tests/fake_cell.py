@@ -51,7 +51,9 @@ def _host_ok(request: web.Request) -> bool:
 
 
 class FakeCell:
-    def __init__(self) -> None:
+    def __init__(self, host: str = "::1") -> None:
+        # Not the test client's 127.0.0.1: the gateway refuses requests from cell addresses.
+        self.host = host
         self.browser_id = str(uuid.uuid4())
         self.pages: list[Page] = [Page(str(uuid.uuid4()))]
         self.cookies: set[str] = set()
@@ -66,25 +68,27 @@ class FakeCell:
         self._sessions = itertools.count(1)
         self._sockets: set[web.WebSocketResponse] = set()
         self._restart: asyncio.Task[None] | None = None
+        self._floods: set[asyncio.Task[None]] = set()
         self.app = web.Application()
         self.app.router.add_get("/json/version", self._version)
         self.app.router.add_get("/json/list", self._list)
         self.app.router.add_get("/json", self._list)
         self.app.router.add_get("/devtools/{kind}/{id}", self._socket)
         self.app.router.add_route("*", "/desktop/{rest:.*}", self._desktop)
-        self.server = TestServer(self.app)
+        self.server = TestServer(self.app, host=host)
 
     @property
     def address(self) -> str:
-        # A DNS name, not an IP: cookie handling differs for names, as in Docker Compose.
-        return f"localhost:{self.server.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.server.port}"
 
     async def start(self) -> None:
         await self.server.start_server()
 
     async def close(self) -> None:
-        if self._restart is not None:
-            self._restart.cancel()
+        for task in (self._restart, *self._floods):
+            if task is not None:
+                task.cancel()
         await self.server.close()
 
     def agent_frames(self) -> list[str]:
@@ -173,6 +177,8 @@ class FakeCell:
         if method == "Browser.close":
             self._begin_restart()
             return
+        if method == "Fake.flood":
+            self._flood(ws)
         if method == "Target.getTargets":
             result = {"targetInfos": [self._info(page) for page in self.pages]}
         elif method == "Target.createTarget":
@@ -205,6 +211,19 @@ class FakeCell:
         for event in after:
             await ws.send_str(json.dumps(event))
 
+    def _flood(self, ws: web.WebSocketResponse) -> None:
+        """Stream big events to `ws` until it closes, as a busy page does."""
+
+        async def flood() -> None:
+            event = json.dumps({"method": "Network.dataReceived", "params": {"x": "y" * 60_000}})
+            try:
+                while not ws.closed:
+                    await ws.send_str(event)
+            except (ConnectionError, RuntimeError):
+                pass
+
+        self._floods.add(asyncio.get_running_loop().create_task(flood()))
+
     def _begin_restart(self) -> None:
         self.closes += 1
         self.up = False
@@ -224,7 +243,9 @@ class FakeCell:
             ws = web.WebSocketResponse()
             await ws.prepare(request)
             async for msg in ws:
-                if msg.type is WSMsgType.TEXT:
+                if msg.type is WSMsgType.TEXT and msg.data == "flood":
+                    self._flood(ws)
+                elif msg.type is WSMsgType.TEXT:
                     await ws.send_str(msg.data)
             return ws
         response = web.json_response({"path": request.path, "query": request.query_string})

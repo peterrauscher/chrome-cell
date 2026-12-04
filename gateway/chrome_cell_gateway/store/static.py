@@ -10,6 +10,7 @@ process left in the browsers.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -19,8 +20,8 @@ import aiohttp
 from ..cdp.client import close_browser
 from ..cdp.discovery import browser_path, fetch_json
 from ..errors import GatewayError
-from ..models import STATIC_POOL, Cell, Lease
-from .base import CellGone, CellStore, Conflict, SocketCloser
+from ..models import STATIC_POOL, Cell, Lease, Profile
+from .base import CellGone, CellStore, Conflict, IPAddress, SocketCloser
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +60,9 @@ class StaticCellStore(CellStore):
         self._recycle_poll = recycle_poll
         self._recycle_timeout = recycle_timeout
         self._recycling: dict[str, _Recycle] = {}
+        # Cell hostnames resolve to the addresses cells connect from; re-resolved each round.
+        self._resolved: dict[str, frozenset[IPAddress]] = {}
+        self._peers: frozenset[IPAddress] = frozenset()
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
@@ -73,6 +77,8 @@ class StaticCellStore(CellStore):
                     ready=False,
                     terminating=False,
                     stopped=False,
+                    # Static cells restart their browser on release (see the module docstring).
+                    profile=Profile.EPHEMERAL,
                     leased=False,
                     lease=None,
                     uid=name,
@@ -135,11 +141,35 @@ class StaticCellStore(CellStore):
                 extra={"fields": {"cell": name}},
             )
 
+    def peer_addresses(self) -> frozenset[IPAddress]:
+        return self._peers
+
     async def _probe_forever(self) -> None:
         while True:
+            await self._resolve()
             await asyncio.gather(*(self._check_safely(name) for name in self._endpoints))
             self._synced.set()
             await asyncio.sleep(self._probe_interval)
+
+    async def _resolve(self) -> None:
+        loop = asyncio.get_running_loop()
+        hosts = {
+            address.rsplit(":", 1)[0].strip("[]")
+            for endpoints in self._endpoints.values()
+            for address in (endpoints.cdp_address, endpoints.vnc_address)
+        }
+        for host in hosts:
+            try:
+                infos = await loop.getaddrinfo(host, None)
+            except OSError as exc:
+                log.warning(
+                    "cannot resolve cell", extra={"fields": {"host": host, "error": str(exc)}}
+                )
+                continue  # keep what it resolved to before
+            self._resolved[host] = frozenset(
+                ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos
+            )
+        self._peers = frozenset().union(*self._resolved.values())
 
     async def _check_safely(self, name: str) -> None:
         # A failed check must not end the prober or a recycle; the next round retries.
