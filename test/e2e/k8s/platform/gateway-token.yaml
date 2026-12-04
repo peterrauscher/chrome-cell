@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: chrome-cell-gateway
+type: Opaque
+stringData:
+  token: e2e-token-local-cluster-only

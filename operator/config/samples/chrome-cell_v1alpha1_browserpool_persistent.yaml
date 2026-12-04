@@ -1,0 +1,14 @@
+# Persistent cells: each keeps its Chrome profile (logins, cookies) on its own
+# volume, config-profiles-<n>. The cell is recreated after every session and
+# mounts the same volume again.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: profiles
+  namespace: chrome-cell
+spec:
+  replicas: 3
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:latest
+    profile:
+      size: 5Gi

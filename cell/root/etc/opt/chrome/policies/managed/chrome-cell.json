@@ -1,0 +1,9 @@
+{
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "LocalNetworkBlockedForUrls": ["*"],
+  "LoopbackNetworkBlockedForUrls": ["*"],
+  "PasswordManagerEnabled": false,
+  "PrivacySandboxPromptEnabled": false,
+  "TranslateEnabled": false
+}

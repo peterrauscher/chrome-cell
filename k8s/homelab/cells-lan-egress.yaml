@@ -1,0 +1,11 @@
+# Lets cells reach sites on your LAN, which the base NetworkPolicy blocks
+# along with every other private range. Set the CIDR to your LAN, as narrow as
+# you can: it also opens your nodes on that range to every page a cell loads,
+# including the gateway's NodePort 30080. Enabled by the commented patch in
+# kustomization.yaml.
+- op: add
+  path: /spec/egress/-
+  value:
+    to:
+    - ipBlock:
+        cidr: 192.168.1.0/24

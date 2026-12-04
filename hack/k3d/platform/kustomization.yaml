@@ -1,0 +1,17 @@
+# The platform as the local k3d clusters run it: operator/config/default with the locally
+# built :dev images, and the gateway on NodePort 30080 (published on the host by k3d).
+# Used by hack/k3d.sh and, with a token added, by the k8s e2e suite.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: chrome-cell
+
+resources:
+- ../../../operator/config/default
+- gateway-nodeport.yaml
+
+images:
+- name: ghcr.io/peterrauscher/chrome-cell-operator
+  newTag: dev
+- name: ghcr.io/peterrauscher/chrome-cell-gateway
+  newTag: dev

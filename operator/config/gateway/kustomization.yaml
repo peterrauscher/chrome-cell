@@ -1,0 +1,8 @@
+resources:
+- rbac.yaml
+- deployment.yaml
+- service.yaml
+images:
+- name: gateway
+  newName: ghcr.io/peterrauscher/chrome-cell-gateway
+  newTag: latest

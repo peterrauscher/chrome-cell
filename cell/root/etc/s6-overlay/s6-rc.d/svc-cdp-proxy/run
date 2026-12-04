@@ -1,0 +1,17 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# Forwards the pod network's CDP port to Chrome's loopback-only DevTools port. The listener is
+# independent of Chrome, so it keeps accepting while Chrome restarts; connections made in that
+# window fail fast. nodelay matters: CDP is many small request/response messages.
+#
+# One dual-stack socket serves IPv4 and IPv6 pod addresses. Without any IPv6 address in the
+# container (IPv6 disabled or compiled out of the kernel) or with the base's DISABLE_IPV6 set,
+# the listener is IPv4-only.
+if [[ -z "${DISABLE_IPV6:-}" ]] && grep -qs . /proc/net/if_inet6; then
+  listen="TCP6-LISTEN:${CDP_PROXY_PORT:-9223},ipv6only=0"
+else
+  listen="TCP4-LISTEN:${CDP_PROXY_PORT:-9223}"
+fi
+exec s6-setuidgid abc socat \
+  "${listen},reuseaddr,fork,nodelay" \
+  "TCP4:127.0.0.1:${CDP_PORT:-9222},nodelay"

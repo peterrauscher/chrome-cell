@@ -1,34 +1,66 @@
+# Quickstart: two Chrome cells behind the gateway, dashboard and API on http://localhost:8080.
+#
+#   docker compose up -d --wait
+#
+# The gateway listens on 127.0.0.1 only. Set GATEWAY_BIND=0.0.0.0 to expose it on the network,
+# and set GATEWAY_TOKEN when you do: without a token anyone who can reach the port drives the
+# browsers. GATEWAY_PORT moves the host port and TAG selects other image tags.
+#
+# Cells publish no host ports: agents and humans reach them through the gateway (CDP at
+# /v1/connect, desktops at /desktop/<cell>/). Both images ship HEALTHCHECKs, so `--wait`
+# returns once Chrome answers CDP and the gateway is up.
+
+x-cell: &cell
+  build: ./cell
+  image: ghcr.io/peterrauscher/chrome-cell:${TAG:-dev}
+  # Chrome's shared memory; Docker's 64 MB default crashes renderers.
+  shm_size: 1g
+  restart: unless-stopped
+
+x-cell-env: &cell-env
+  # On release the gateway restarts the browser and the cell wipes the browser profile
+  # (cookies, storage, cache, history, downloads) before it starts again. The container itself
+  # is not recreated.
+  CHROME_EPHEMERAL_PROFILE: "1"
+
 services:
-  chrome-cell:
-    build: .
-    image: ghcr.io/peterrauscher/chrome-cell:local
-    hostname: chrome-cell
-    shm_size: "1gb"
-    security_opt:
-      - seccomp=unconfined
-    ports:
-      - "3001:3001"
-      - "127.0.0.1:9223:9223"
+  cell-0:
+    <<: *cell
     environment:
-      PUID: "1000"
-      PGID: "1000"
-      TZ: America/Los_Angeles
-      LAUNCH_URL: about:blank
-      TITLE: chrome-cell
-    volumes:
-      - ./config:/config
-    restart: unless-stopped
+      <<: *cell-env
+      # KasmVNC serves under the path the gateway proxies verbatim.
+      SUBFOLDER: /desktop/cell-0/
+    # Each cell shares a network with the gateway only, so a compromised cell cannot reach
+    # the other cell's unauthenticated CDP and desktop ports.
+    networks: [cell-0]
+
+  cell-1:
+    <<: *cell
+    environment:
+      <<: *cell-env
+      SUBFOLDER: /desktop/cell-1/
+    networks: [cell-1]
 
   gateway:
     build: ./gateway
-    image: ghcr.io/peterrauscher/chrome-cell-gateway:local
+    image: ghcr.io/peterrauscher/chrome-cell-gateway:${TAG:-dev}
     ports:
-      - "8080:8080"
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-8080}:8080"
     environment:
-      NUM_CELLS: "1"
-      CELL_HOST_TEMPLATE: chrome-cell
-      CELL_VNC_PORT: "3000"
-      CELL_CDP_PORT: "9223"
+      # Static mode: cell names are these service hostnames.
+      CELLS: cell-0,cell-1
+      # Passed through only when set in the environment.
+      GATEWAY_TOKEN:
+    networks: [default, cell-0, cell-1]
     depends_on:
-      - chrome-cell
+      cell-0:
+        condition: service_healthy
+      cell-1:
+        condition: service_healthy
     restart: unless-stopped
+
+networks:
+  # The gateway's own network, where its published port lives.
+  default:
+  cell-0:
+  cell-1:

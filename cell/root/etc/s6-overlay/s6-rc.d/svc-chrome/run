@@ -1,0 +1,9 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# Runs the cell's browser in the KasmVNC X session. s6 restarts it whenever it exits (crash,
+# kill, Browser.close, or a human closing the window), at most once per second. s6 stops it with
+# SIGINT (down-signal): Chrome treats SIGTERM as session end and skips flushing cookies and locks.
+# Root does nothing here: the profile is writable by the browser, so a root process preparing it
+# could be steered through symlinks to files outside it. The base's init already hands the
+# /config mount point to abc.
+exec s6-setuidgid abc /usr/local/libexec/chrome-cell/launch-chrome

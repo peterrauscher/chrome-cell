@@ -1,0 +1,36 @@
+# Refuses voluntary evictions (node drains, cluster-autoscaler scale-downs)
+# of cells a session holds. The gateway labels a cell leased=true in the same
+# patch that writes the lease and never removes the label: the release deletes
+# the pod.
+#
+# Why minAvailable with an unreachable integer, not maxUnavailable: 0. With
+# maxUnavailable (or a percentage), the disruption controller takes the
+# expected pod count from the pods' controller through its scale subresource,
+# here BrowserPool .spec.replicas. An autoscaled pool ignores that field (it
+# defaults to 1), so a pool with six leased cells would allow five evictions.
+# An integer minAvailable skips that lookup: desired healthy = minAvailable,
+# and allowed disruptions = healthy - desired, clamped to 0. No pool reaches
+# this number, so a Ready leased cell can never be evicted. See
+# getExpectedPodCount in kubernetes/pkg/controller/disruption/disruption.go.
+#
+# A leased cell that is not Ready may still be evicted (AlwaysAllow), so a
+# drain cannot hang on a browser that is dead anyway.
+#
+# Known gap: the budget covers cells that are leased when the eviction is
+# checked. An eviction of an idle cell that the API server has already
+# admitted can race a lease written in the same instant, and then delete the
+# newly leased cell. The window is the eviction handler's own time between
+# reading the pod and deleting it. Closing it would take an admission webhook.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: leased-cells
+  labels:
+    app.kubernetes.io/name: chrome-cell
+spec:
+  minAvailable: 1000000
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chrome-cell
+      chrome-cell.peterrauscher.dev/leased: "true"
+  unhealthyPodEvictionPolicy: AlwaysAllow

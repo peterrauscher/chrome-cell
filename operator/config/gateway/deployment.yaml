@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  labels:
+    app.kubernetes.io/name: chrome-cell-gateway
+spec:
+  # The gateway keeps no state of its own (leases live on the cell pods), so
+  # any number of replicas can serve any request.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chrome-cell-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: chrome-cell-gateway
+    spec:
+      serviceAccountName: gateway
+      securityContext:
+        # Meets the "restricted" Pod Security Standard.
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # Shutdown sequence, driven by the gateway itself (so no preStop hook):
+      # on SIGTERM it keeps serving for a 5 s lame duck while /readyz answers
+      # 503, so routing drops it before it stops accepting; then it closes its
+      # sockets and exits within at most 24 s in total. 30 s covers that.
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: chrome-cell-gateway
+      containers:
+      - name: gateway
+        image: gateway
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: GATEWAY_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: chrome-cell-gateway
+              key: token
+              optional: true
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: http
+          # Every 2 s, out after one failure: the 503 of the lame duck is seen
+          # within its 5 s.
+          periodSeconds: 2
+          timeoutSeconds: 1
+          failureThreshold: 1
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          # /healthz stays 200 until the process exits, and the kubelet never
+          # restarts a container of a terminating pod, so liveness cannot cut
+          # the shutdown short. Three 3 s timeouts 10 s apart before a restart.
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}

@@ -1,0 +1,21 @@
+# A small ephemeral pool for local development: it grows with demand up to four cells and
+# keeps one warm idle cell. Requests are small so it fits a laptop.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: local
+  namespace: chrome-cell
+spec:
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 4
+    minIdle: 1
+    scaleDownDelaySeconds: 60
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:dev
+    resources:
+      requests:
+        cpu: 100m
+        memory: 384Mi
+      limits:
+        memory: 2Gi

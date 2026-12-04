@@ -1,0 +1,31 @@
+# Installs the whole platform into namespace chrome-cell: the BrowserPool CRD,
+# the operator, the gateway and the cell NetworkPolicy.
+#   kubectl apply -k config/default
+# then create a BrowserPool (see config/samples).
+namespace: chrome-cell
+
+# Prefixes every name, so the gateway Service becomes chrome-cell-gateway and
+# cluster-scoped RBAC cannot collide with other installs.
+namePrefix: chrome-cell-
+
+resources:
+- ../crd
+- ../rbac
+- ../manager
+- ../gateway
+- ../cells
+# Expose the operator's metrics. Add ../prometheus for a ServiceMonitor and
+# ../network-policy to restrict who may scrape them.
+- metrics_service.yaml
+
+patches:
+# Serve operator metrics over HTTPS on :8443, protected by authn/authz.
+# More info: https://book.kubebuilder.io/reference/metrics
+- path: manager_metrics_patch.yaml
+  target:
+    kind: Deployment
+    name: controller-manager
+
+# Markers for the kubebuilder CLI; keep them.
+# +kubebuilder:scaffold:crdkustomizecainjectionns
+# +kubebuilder:scaffold:crdkustomizecainjectionname

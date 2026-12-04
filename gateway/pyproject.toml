@@ -1,0 +1,49 @@
+[project]
+name = "chrome-cell-gateway"
+version = "0.1.0"
+description = "Gateway that leases chrome-cell browsers to agents and proxies CDP, screencast and desktop traffic."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aiohttp>=3.14,<3.15",
+    "prometheus-client>=0.26,<0.27",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=1",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["chrome_cell_gateway"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF", "PL", "S", "C4", "PIE", "RET"]
+ignore = [
+    "PLR0911",  # dispatch functions return early per case
+    "PLR0912",
+    "PLR0913",
+    "PLR2004",  # protocol constants (status codes, close codes) read better inline
+    "S104",     # binding 0.0.0.0 is the point of a server
+    "ASYNC109", # explicit timeout parameters are part of these APIs
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "PLR0915", "ASYNC110"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error"]

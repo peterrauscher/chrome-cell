@@ -1,0 +1,64 @@
+# A single-namespace homelab install: the platform from operator/config/default,
+# five persistent cells, and the gateway on every node at port 30080.
+#
+# 1. Create the gateway token. The file is git-ignored, and the build fails
+#    while it is missing, so the gateway never runs with a known credential.
+#    This writes the file only when openssl produced a token, and fails
+#    otherwise (kustomize itself accepts an empty file):
+#
+#      t=$(openssl rand -base64 32) && test -n "$t" && \
+#        printf %s "$t" > k8s/homelab/gateway-token && test -s k8s/homelab/gateway-token
+#
+# 2. Coming from the earlier static install (k8s/base)? Retire its objects
+#    first. Its NetworkPolicy would otherwise keep the desktops open to every
+#    pod, and its NodePort Service holds port 30080. The profile volumes
+#    config-chrome-cell-0 … config-chrome-cell-4 stay and are reused, because
+#    this pool is named chrome-cell.
+#
+#      kubectl -n chrome-cell delete statefulset chrome-cell
+#      kubectl -n chrome-cell delete deployment viewport-gateway
+#      kubectl -n chrome-cell delete service viewport-gateway viewport-gateway-ui \
+#        chrome-cell chrome-cell-cdp \
+#        chrome-cell-0-ui chrome-cell-1-ui chrome-cell-2-ui chrome-cell-3-ui chrome-cell-4-ui
+#      kubectl -n chrome-cell delete networkpolicy chrome-cell
+#      kubectl -n chrome-cell delete configmap chrome-cell
+#      kubectl -n chrome-cell delete secret chrome-cell-ui
+#
+# 3. Apply:
+#
+#      kubectl apply -k k8s/homelab
+#
+#    On a fresh cluster the first apply installs everything except the
+#    BrowserPool: kubectl resolves its kind before the CRD it just created is
+#    served ("no matches for kind BrowserPool"). Apply a second time.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: chrome-cell
+
+resources:
+- ../../operator/config/default
+- browserpool.yaml
+- gateway-nodeport.yaml
+
+secretGenerator:
+- name: chrome-cell-gateway
+  files:
+  - token=gateway-token
+
+patches:
+# The base gateway runs without auth when the Secret is absent. Here the
+# Secret is required, so a missing token keeps the gateway from starting.
+- path: gateway-token-required.yaml
+# Uncomment to let cells reach sites on your LAN (edit the CIDR in the file
+# first). The base policy blocks every private range.
+# - path: cells-lan-egress.yaml
+#   target:
+#     kind: NetworkPolicy
+#     name: chrome-cell-cells
+# Uncomment if your pod or Service CIDRs lie outside the private ranges (edit
+# the CIDRs in the file first), so cells cannot reach them.
+# - path: cells-cluster-cidrs.yaml
+#   target:
+#     kind: NetworkPolicy
+#     name: chrome-cell-cells

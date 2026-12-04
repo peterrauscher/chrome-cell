@@ -1,0 +1,132 @@
+#!/bin/bash
+# Prepares the profile and execs the cell's browser. svc-chrome runs this as abc and reruns it
+# whenever the browser exits. Every variable gets its default here, at the point of use: s6
+# drops empty variables, and an empty value must not crash-loop the cell.
+set -euo pipefail
+
+log() {
+  echo "[svc-chrome] $*" >&2
+}
+
+# Configuration and storage problems do not heal within a second; retry them slowly instead.
+# exec, so the stop signal reaches sleep directly instead of waiting for bash's foreground child.
+retry_later() {
+  log "$*; retrying in 30 s"
+  exec sleep 30
+}
+
+# The ASCII whitespace Chromium trims from every argument (base::TrimWhitespaceASCII).
+ascii_space=$' \t\n\v\f\r'
+trim() {
+  local s=$1
+  s="${s#"${s%%[!"${ascii_space}"]*}"}"
+  printf '%s' "${s%"${s##*[!"${ascii_space}"]}"}"
+}
+
+# The ephemeral reset deletes the profile, so it must be a dedicated directory strictly below
+# /config: absolute, no "." or "..", no trailing slash, no glob or whitespace characters, and not
+# /config itself, the base's dot directories, ssl or Downloads. Every component starting with a
+# letter or digit covers all but the last two.
+profile="${CHROME_PROFILE_DIR:-/config/chrome}"
+component='[A-Za-z0-9][A-Za-z0-9._-]*'
+if [[ ! "${profile}" =~ ^/config(/${component})+$ || "${profile}" =~ ^/config/(ssl|Downloads)(/|$) ]]; then
+  retry_later "CHROME_PROFILE_DIR=${profile} must be a dedicated directory below /config whose" \
+    "path components start with a letter or digit and contain only letters, digits, '.', '_'" \
+    "and '-' (not ssl or Downloads)"
+fi
+storage_failure() {
+  retry_later "profile ${profile} is unusable: $1"
+}
+
+# Chrome reads any argument that starts with "-" after trimming as a switch, URL position or not.
+launch_url="$(trim "${LAUNCH_URL:-}")"
+launch_url="${launch_url:-about:blank}"
+if [[ "${launch_url}" == -* ]]; then
+  retry_later "LAUNCH_URL=${launch_url} starts with '-', so Chrome would read it as a switch"
+fi
+
+# s6-rc orders process starts but does not wait for readiness. Start the browser only once
+# openbox manages the display, so its window is decorated and maximized the same way every time.
+export DISPLAY="${DISPLAY:-:1}"
+wm_deadline=$((SECONDS + 60))
+until [[ "$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null)" == *'window id'* ]]; do
+  if ((SECONDS >= wm_deadline)); then
+    log "no window manager on display ${DISPLAY} after 60 s; retrying"
+    exit 1
+  fi
+  sleep 0.2
+done
+
+# CHROME_EPHEMERAL_PROFILE=1 resets the browser, not the machine: it clears the profile and
+# ~/Downloads (Chrome saves downloads outside the profile). Other files under /config (~/.pki,
+# crash reports, dotfiles) and processes started from the desktop survive a browser restart;
+# only a new container is clean. rm -rf removes a symlinked path or symlinks inside it, never
+# their targets.
+if [[ "${CHROME_EPHEMERAL_PROFILE:-0}" == 1 ]]; then
+  rm -rf -- "${profile}" "${HOME:-/config}/Downloads" || storage_failure "cannot delete it"
+fi
+if ! { mkdir -p -- "${profile}" && chmod 0700 -- "${profile}"; }; then
+  storage_failure "cannot create it or make it private to $(id -un)"
+fi
+# Catches a full or read-only volume before Chrome fails on it in less obvious ways. mktemp picks
+# a fresh name, so nothing left in the profile can make the test fail forever.
+probe="$(mktemp -p "${profile}" .write-test.XXXXXX 2>/dev/null)" || storage_failure "cannot write to it"
+if ! { printf x >"${probe}"; } 2>/dev/null; then
+  rm -f -- "${probe}" 2>/dev/null || true
+  storage_failure "cannot write to it"
+fi
+rm -f -- "${probe}" || storage_failure "cannot delete its write test file ${probe}"
+# A browser that died without shutting down (crash, SIGKILL, container restart) leaves locks
+# naming a pid and hostname that no longer exist, and Chrome then refuses the profile. s6 runs
+# exactly one browser per container, so any lock found here is stale.
+rm -f -- "${profile}"/Singleton{Cookie,Lock,Socket} || storage_failure "cannot remove stale locks"
+
+if [[ "${CHROME_SANDBOX:-0}" == 1 ]]; then
+  sandbox_args=()
+else
+  # --test-type suppresses the "unsupported command-line flag" infobar that --no-sandbox adds,
+  # which would shrink the viewport agents see.
+  sandbox_args=(--no-sandbox --test-type)
+fi
+# Operator-supplied flags, split on ASCII whitespace without glob expansion or shell evaluation.
+# Chromium trims the same six characters from every argument, so "--no-sandbox\r" is
+# --no-sandbox to it; read splits only on space, tab and newline, so the other three become
+# spaces first. read returns 1 at the end of input, which is the expected case here.
+flags="${CHROME_FLAGS:-}"
+read -r -d '' -a requested_args <<<"${flags//[$'\v\f\r']/ }" || true
+# The cell owns these switches: CHROME_FLAGS must not move DevTools, open it to web origins, move
+# the profile out of reach of the ephemeral wipe, or turn off a sandbox the pod's security
+# settings were chosen for. Chrome honours the last copy of a repeated switch, but Debian's
+# arm64 wrapper reorders arguments, so copies are dropped rather than outvoted. Chrome accepts
+# one or two leading dashes. "--" goes too: nothing after it would be read as a switch.
+owned='^--?(user-data-dir|remote-debugging-address|remote-debugging-port|remote-allow-origins|no-sandbox)(=|$)'
+extra_args=()
+for arg in "${requested_args[@]}"; do
+  if [[ "${arg}" == -- || "${arg}" =~ ${owned} ]]; then
+    log "ignoring CHROME_FLAGS entry ${arg}: reserved by the cell"
+  else
+    extra_args+=("${arg}")
+  fi
+done
+
+# Headed Chrome binds DevTools to loopback only; svc-cdp-proxy exposes it on CDP_PROXY_PORT.
+# Without --remote-allow-origins Chrome rejects DevTools WebSockets that carry an Origin header,
+# so web pages cannot drive the browser; CDP clients send none. The background-throttling
+# switches keep timers and rendering running in tabs and windows nobody is looking at, which is
+# the normal case for an agent.
+exec /usr/local/bin/chrome-bin \
+  --no-first-run \
+  --no-default-browser-check \
+  --disable-search-engine-choice-screen \
+  --hide-crash-restore-bubble \
+  --password-store=basic \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  --disable-hang-monitor \
+  "${extra_args[@]}" \
+  --user-data-dir="${profile}" \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="${CDP_PORT:-9222}" \
+  "${sandbox_args[@]}" \
+  "${launch_url}"
