@@ -24,7 +24,10 @@ spec:
         runAsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      # Closing proxied WebSockets on SIGTERM takes well under this.
+      # Shutdown sequence, driven by the gateway itself (so no preStop hook):
+      # on SIGTERM it keeps serving for a 5 s lame duck while /readyz answers
+      # 503, so routing drops it before it stops accepting; then it closes its
+      # sockets and exits within at most 24 s in total. 30 s covers that.
       terminationGracePeriodSeconds: 30
       topologySpreadConstraints:
       - maxSkew: 1
@@ -56,12 +59,20 @@ spec:
           httpGet:
             path: /readyz
             port: http
-          periodSeconds: 5
+          # Every 2 s, out after one failure: the 503 of the lame duck is seen
+          # within its 5 s.
+          periodSeconds: 2
+          timeoutSeconds: 1
+          failureThreshold: 1
         livenessProbe:
           httpGet:
             path: /healthz
             port: http
+          # /healthz stays 200 until the process exits, and the kubelet never
+          # restarts a container of a terminating pod, so liveness cannot cut
+          # the shutdown short. Three 3 s timeouts 10 s apart before a restart.
           periodSeconds: 10
+          timeoutSeconds: 3
           failureThreshold: 3
         resources:
           requests:
