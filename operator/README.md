@@ -112,6 +112,11 @@ Sizing:
 Persistent pools create PVC `config-<cell>` before the cell, if it does not exist. The claim has no
 owner and the operator never deletes it, so profiles outlive cells and pools.
 
+Every cell carries `chrome-cell.peterrauscher.dev/profile: persistent` or `ephemeral`; the gateway
+never gives a persistent cell to a request that names neither a pool nor a cell, and treats a cell
+without the label as ephemeral. The label is pod metadata, outside the template hash, so adding it
+rolled no cell: a persistent pool created before it existed needs its idle cells deleted once.
+
 Rollouts: each cell carries `chrome-cell.peterrauscher.dev/template-hash`, a hash of the rendered
 pod template. A cell with another hash is outdated. The operator proactively deletes one unleased
 outdated cell (unready ones first, then the highest ordinal) and starts the next only when no cell

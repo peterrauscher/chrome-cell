@@ -15,6 +15,13 @@ const (
 	// LabelLeased is set to "true" by the gateway in the same patch that
 	// writes the lease, so a PodDisruptionBudget can protect leased cells.
 	LabelLeased = "chrome-cell.peterrauscher.dev/leased"
+	// LabelProfile says whether the cell keeps its profile across sessions:
+	// ProfilePersistent or ProfileEphemeral. The operator sets it at
+	// creation; the gateway never hands a persistent cell to a request that
+	// names neither a pool nor a cell.
+	LabelProfile      = "chrome-cell.peterrauscher.dev/profile"
+	ProfilePersistent = "persistent"
+	ProfileEphemeral  = "ephemeral"
 
 	CellAppName = "chrome-cell"
 	ManagedBy   = "chrome-cell-operator"

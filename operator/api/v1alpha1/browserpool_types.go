@@ -38,7 +38,6 @@ type BrowserPoolSpec struct {
 
 // AutoscalingSpec sizes the pool from the number of leased cells.
 // +kubebuilder:validation:XValidation:rule="!has(self.minReplicas) || self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
-// +kubebuilder:validation:XValidation:rule="(has(self.minReplicas) ? self.minReplicas : 0) + (has(self.minIdle) ? self.minIdle : 1) >= 1",message="minReplicas + minIdle must be at least 1, or the pool can never get a cell to lease"
 type AutoscalingSpec struct {
 	// MinReplicas is the smallest pool size.
 	// +kubebuilder:default=0
@@ -54,8 +53,10 @@ type AutoscalingSpec struct {
 	MaxReplicas int32 `json:"maxReplicas"`
 
 	// MinIdle is the number of warm idle cells kept beyond the leased ones.
+	// At least 1: with none, the target is only the leased count and the pool
+	// could never grow to give a new session a cell.
 	// +kubebuilder:default=1
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
 	MinIdle *int32 `json:"minIdle,omitempty"`

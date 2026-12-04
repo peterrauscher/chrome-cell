@@ -149,9 +149,9 @@ var _ = Describe("BrowserPool controller", func() {
 			Entry("minReplicas above maxReplicas", "minmax", chromecellv1alpha1.BrowserPoolSpec{
 				Autoscaling: &chromecellv1alpha1.AutoscalingSpec{MinReplicas: ptr.To[int32](3), MaxReplicas: 2},
 			}, "minReplicas must not exceed maxReplicas"),
-			Entry("a pool that can never wake", "asleep", chromecellv1alpha1.BrowserPoolSpec{
+			Entry("a pool that can never grow", "asleep", chromecellv1alpha1.BrowserPoolSpec{
 				Autoscaling: &chromecellv1alpha1.AutoscalingSpec{MaxReplicas: 2, MinIdle: ptr.To[int32](0)},
-			}, "minReplicas + minIdle must be at least 1"),
+			}, "spec.autoscaling.minIdle"),
 			Entry("a platform-owned env name", "port", withEnv(corev1.EnvVar{Name: "CDP_PROXY_PORT", Value: "9999"}),
 				"are owned by the platform"),
 			Entry("the sandbox through env", "sandbox", withEnv(corev1.EnvVar{Name: "CHROME_SANDBOX", Value: "1"}),
@@ -230,6 +230,7 @@ var _ = Describe("BrowserPool controller", func() {
 			Expect(pod.Labels).To(HaveKey(chromecellv1alpha1.LabelTemplateHash))
 			Expect(pod.OwnerReferences).To(ConsistOf(HaveField("UID", pool.UID)))
 			Expect(pod.Spec.Hostname).To(Equal("persistent-1"))
+			Expect(pod.Labels).To(HaveKeyWithValue(chromecellv1alpha1.LabelProfile, chromecellv1alpha1.ProfilePersistent))
 			Expect(pod.Spec.Subdomain).To(Equal(pool.Name))
 			Expect(pod.Spec.Volumes).To(ContainElement(HaveField("PersistentVolumeClaim.ClaimName", "config-persistent-1")))
 			chrome := pod.Spec.Containers[0]
@@ -275,6 +276,7 @@ var _ = Describe("BrowserPool controller", func() {
 			pod := &corev1.Pod{}
 			get(pod, "ephemeral-0")
 			Expect(pod.Spec.Volumes).To(ContainElement(And(HaveField("Name", configVolume), HaveField("EmptyDir", Not(BeNil())))))
+			Expect(pod.Labels).To(HaveKeyWithValue(chromecellv1alpha1.LabelProfile, chromecellv1alpha1.ProfileEphemeral))
 			Expect(pod.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "CHROME_EPHEMERAL_PROFILE", Value: "1"}))
 		})
 

@@ -131,6 +131,11 @@ func cellPod(pool *chromecellv1alpha1.BrowserPool, template *corev1.PodSpec, has
 	name := cellName(pool.Name, ordinal)
 	labels := cellLabels(pool.Name)
 	labels[chromecellv1alpha1.LabelTemplateHash] = hash
+	// Pod metadata, outside the hashed spec: adding it rolls no cell.
+	labels[chromecellv1alpha1.LabelProfile] = chromecellv1alpha1.ProfileEphemeral
+	if pool.Spec.Cell.Profile != nil {
+		labels[chromecellv1alpha1.LabelProfile] = chromecellv1alpha1.ProfilePersistent
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            name,
