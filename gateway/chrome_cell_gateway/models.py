@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -30,6 +31,23 @@ _SESSION_ID = re.compile(
     r"^([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?)\.([A-Za-z0-9_-]{22})$"
 )
 _DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def parse_ip(text: str) -> IPAddress | None:
+    """`text` as an address in one canonical form, None if it is not one.
+
+    The zone index goes, and IPv4-mapped IPv6 becomes plain IPv4: a dual-stack socket reports
+    an IPv4 peer as ::ffff:a.b.c.d, and both spellings must compare equal.
+    """
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
 
 
 class LockOwner(StrEnum):
@@ -208,6 +226,8 @@ class Cell:
     lease: Lease | None
     uid: str
     version: str
+    # Every address the cell's pod has (Kubernetes: status.podIPs), as parse_ip returns them.
+    addresses: frozenset[IPAddress] = frozenset()
 
     @property
     def state(self) -> CellState:

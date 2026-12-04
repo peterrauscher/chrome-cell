@@ -21,7 +21,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from yarl import URL
 
-from chrome_cell_gateway.models import LEASE_ANNOTATION, POOL_LABEL
+from chrome_cell_gateway.models import LEASE_ANNOTATION, POOL_LABEL, PROFILE_LABEL
 
 CELL_LABELS = {"app.kubernetes.io/name": "chrome-cell"}
 
@@ -51,12 +51,14 @@ class Fault:
 
     `commit`: apply the write before failing. `mode`: "500" answers 500, "truncate" sends half
     a body and drops the connection, "hold" waits for `gate` before answering normally.
+    `after_delete`: runs with the pod name once a DELETE committed, before the answer.
     """
 
     method: str
     mode: str
     commit: bool = True
     gate: asyncio.Event | None = None
+    after_delete: Callable[[str], Any] | None = None
 
 
 class FakeKube:
@@ -104,7 +106,13 @@ class FakeKube:
         annotations: dict[str, str] | None = None,
         labels: dict[str, str] | None = None,
         pod_ip: str = "127.0.0.1",
+        pod_ips: tuple[str, ...] = (),
+        profile: str | None = "ephemeral",
+        claim: str | None = None,
     ) -> dict[str, Any]:
+        """A cell pod, as the operator makes them: profile label, and a PVC if `claim`."""
+        profile_label = {} if profile is None else {PROFILE_LABEL: profile}
+        volumes = [{"name": "profile", "persistentVolumeClaim": {"claimName": claim}}]
         pod = {
             "kind": "Pod",
             "apiVersion": "v1",
@@ -112,12 +120,14 @@ class FakeKube:
                 "name": name,
                 "namespace": self.namespace,
                 "uid": str(uuid.uuid4()),
-                "labels": {**CELL_LABELS, POOL_LABEL: pool, **(labels or {})},
+                "labels": {**CELL_LABELS, POOL_LABEL: pool, **profile_label, **(labels or {})},
                 "annotations": dict(annotations or {}),
             },
+            "spec": {"volumes": volumes if claim else []},
             "status": {
                 "phase": "Running",
                 "podIP": pod_ip,
+                "podIPs": [{"ip": ip} for ip in (pod_ip, *pod_ips)],
                 "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
             },
         }
@@ -349,4 +359,6 @@ class FakeKube:
         if "deletionTimestamp" not in meta:
             pod = merge_patch(pod, {"metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"}})
             pod = self._commit("MODIFIED", pod)
+        if fault is not None and fault.after_delete is not None:
+            fault.after_delete(name)
         return await self._answer(request, fault, copy.deepcopy(pod))

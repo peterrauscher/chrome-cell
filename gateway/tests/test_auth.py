@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from http.cookies import SimpleCookie
 from typing import Any
 
+import aiohttp
 import pytest
 from aiohttp import WSServerHandshakeError
-from aiohttp.test_utils import TestClient
+from aiohttp.test_utils import TestClient, TestServer
 
+from chrome_cell_gateway.app import create_app
+from chrome_cell_gateway.config import Settings
+from chrome_cell_gateway.store import StaticCellStore, StaticEndpoints
 from chrome_cell_gateway.web.tickets import TICKET_SECONDS, Tickets, Zone
 
-from .conftest import static_gateway
-from .fake_cell import FakeCell
+from .conftest import SETTINGS, static_gateway
+from .fake_cell import FRONTEND_HTML, FakeCell
 
 TOKEN = "s3cret-token"
 BEARER = {"Authorization": f"Bearer {TOKEN}"}
@@ -165,7 +170,9 @@ async def test_devtools_ticket_works_only_in_its_own_zone(fake_cell: FakeCell) -
         assert path == zone
 
         own = f"http://{client.host}:{client.port}"
-        assert (await client.get(f"{zone}inspector.html", headers=_cookie(ticket))).status != 401
+        frontend = await client.get(f"{zone}inspector.html", headers=_cookie(ticket))
+        assert frontend.status == 200
+        assert await frontend.text() == FRONTEND_HTML
         async with client.ws_connect(
             f"{zone}page/{page}", headers=_cookie(ticket), origin=own
         ) as ws:
@@ -212,7 +219,8 @@ async def test_cell_never_sees_credentials_nor_sets_cookies(fake_cell: FakeCell)
         headers = seen.headers
         assert "Authorization" not in headers and "Origin" not in headers
         assert "Referer" not in headers and "X-Real-IP" not in headers
-        assert headers["Cookie"] == "theme=dark"
+        # No cookie is the cell's own: none is forwarded, the ticket and older ones included.
+        assert "Cookie" not in headers
         assert headers["X-Forwarded-For"] == "127.0.0.1"
         assert headers["Host"] == f"{client.host}:{client.port}"
         assert seen.query_string == "v=2"
@@ -242,3 +250,57 @@ async def test_requests_from_a_cell_are_refused() -> None:
             assert (await client.get("/healthz")).status == 200
     finally:
         await inside.close()
+
+
+async def test_cell_content_cannot_install_a_service_worker(fake_cell: FakeCell) -> None:
+    async with static_gateway({"cell-0": fake_cell}, token=TOKEN) as client:
+        sid = await _lease(client)
+        desktop, _ = await _ticket(client, "/desktop/cell-0/")
+        devtools, _ = await _ticket(client, f"/v1/sessions/{sid}/devtools/inspector.html")
+        zones = (
+            ("/desktop/cell-0/sw.js", desktop),
+            (f"/v1/sessions/{sid}/devtools/inspector.html", devtools),
+        )
+        for path, ticket in zones:
+            worker = {**_cookie(ticket), "Service-Worker": "script"}
+            refused = await client.get(path, headers=worker)
+            assert refused.status == 403, path
+            assert (await refused.json())["error"]["code"] == "forbidden"
+            # Pages still load, without the header that would widen a worker's scope.
+            page = await client.get(path, headers=_cookie(ticket))
+            assert page.status == 200, path
+            assert "Service-Worker-Allowed" not in page.headers
+        assert len(fake_cell.desktop_requests) == 1
+
+
+async def test_a_slashless_desktop_link_trades_its_token(fake_cell: FakeCell) -> None:
+    async with static_gateway({"cell-0": fake_cell}, token=TOKEN) as client:
+        await _lease(client)
+        redirect = await client.get(
+            "/desktop/cell-0", params={"token": TOKEN, "resize": "remote"}, allow_redirects=False
+        )
+        assert redirect.status == 303
+        assert redirect.headers["Location"].endswith("/desktop/cell-0/?resize=remote")
+        morsel = next(iter(SimpleCookie(redirect.headers["Set-Cookie"]).values()))
+        assert morsel["path"] == "/desktop/cell-0/"
+        page = await client.session.get(
+            redirect.headers["Location"], headers=_cookie(morsel.value), allow_redirects=False
+        )
+        assert page.status == 200
+
+
+async def test_nothing_but_health_is_served_before_every_cell_address_is_known() -> None:
+    settings = replace(SETTINGS, cells=("cell-0",))
+
+    def store_factory(_: Settings, http: aiohttp.ClientSession) -> StaticCellStore:
+        # Does not resolve (yet): any client could be this cell.
+        endpoint = "cell-0.invalid:9223"
+        return StaticCellStore({"cell-0": StaticEndpoints(endpoint, endpoint)}, http)
+
+    async with TestClient(TestServer(create_app(settings, store_factory=store_factory))) as client:
+        for path in ("/v1/cells", "/v1/sessions", "/desktop/cell-0/", "/"):
+            refused = await client.get(path)
+            assert refused.status == 503, path
+            assert (await refused.json())["error"]["code"] == "not_ready"
+        assert (await client.get("/healthz")).status == 200
+        assert (await client.get("/readyz")).status == 503

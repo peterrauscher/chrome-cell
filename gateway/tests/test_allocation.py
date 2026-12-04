@@ -7,8 +7,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from chrome_cell_gateway.errors import CellBusy, NoCapacity, SessionNotFound
-from chrome_cell_gateway.models import LEASE_ANNOTATION, LEASED_LABEL, POOL_LABEL, PROFILE_LABEL
+from chrome_cell_gateway import sessions as sessions_module
+from chrome_cell_gateway.errors import CellBusy, NoCapacity, SessionNotFound, StoreUnavailable
+from chrome_cell_gateway.models import LEASE_ANNOTATION, LEASED_LABEL, POOL_LABEL, parse_ip
 from chrome_cell_gateway.sessions import AcquireRequest, ReleaseReason, SocketKind
 
 from .conftest import RecordingSocket, eventually, replica
@@ -423,13 +424,80 @@ async def test_failed_disconnect_release_is_retried(kube: FakeKube) -> None:
         assert kube.count("DELETE") == 3
 
 
-async def test_unscoped_acquires_never_land_on_a_persistent_profile(kube: FakeKube) -> None:
-    kube.add_pod("logins-0", pool="logins", labels={PROFILE_LABEL: "persistent"})
-    kube.add_pod("pool-5", labels={PROFILE_LABEL: "ephemeral"})
+async def test_unscoped_acquires_take_only_proven_ephemeral_cells(kube: FakeKube) -> None:
+    kube.add_pod("logins-0", pool="logins", profile="persistent")
+    kube.add_pod("old-0", pool="old", profile=None)  # from before the label existed
+    kube.add_pod("mislabeled-0", pool="mislabeled", claim="profile-mislabeled-0")
+    kube.add_pod("pool-5")
     async with replica(kube) as a:
         first = await a.sessions.acquire(AcquireRequest())
         assert first.name == "pool-5"
         with pytest.raises(NoCapacity, match="persistent pools must be requested by name"):
             await a.sessions.acquire(AcquireRequest())
-        named = await a.sessions.acquire(AcquireRequest(pool="logins"))
-        assert named.name == "logins-0" and named.profile == "persistent"
+        for pool in ("logins", "old", "mislabeled"):
+            named = await a.sessions.acquire(AcquireRequest(pool=pool))
+            assert named.name == f"{pool}-0" and named.profile == "persistent"
+
+
+async def test_shutdown_drains_a_claim_abandoned_mid_write(kube: FakeKube) -> None:
+    kube.add_pod("pool-0")
+    async with replica(kube) as a:
+        gate = asyncio.Event()
+        kube.faults.append(Fault("PATCH", "hold", commit=True, gate=gate))
+        acquire = asyncio.create_task(a.sessions.acquire(AcquireRequest(ttl_seconds=0)))
+        await eventually(lambda: kube.lease_of("pool-0") is not None)
+        acquire.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await acquire
+        # Shutdown begins while the write's answer is still out: no client has the id, and
+        # with ttl 0 no reaper would ever end it.
+        stopping = asyncio.create_task(a.sessions.stop(grace=5))
+        await asyncio.sleep(0.1)
+        assert not stopping.done()
+        gate.set()
+        await stopping
+        assert kube.terminating("pool-0")
+
+
+async def test_a_release_whose_first_read_is_slow_still_finishes(kube: FakeKube) -> None:
+    kube.add_pod("pool-0")
+    async with replica(kube, release_wait=0.2) as a:
+        cell = await a.sessions.acquire(AcquireRequest(ttl_seconds=0))
+        assert cell.lease is not None
+        gate = asyncio.Event()
+        kube.faults.append(Fault("GET", "hold", gate=gate))
+        with pytest.raises(StoreUnavailable, match="continues"):
+            await a.sessions.release(cell.lease.id, ReleaseReason.API)
+        gate.set()
+        await eventually(lambda: kube.terminating("pool-0"))
+
+
+async def test_ticket_confirmation_shares_one_read_and_outruns_a_stale_cache(
+    kube: FakeKube, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions_module, "_CONFIRM_SECONDS", 0.2)
+    kube.add_pod("pool-0")
+    async with replica(kube) as a, replica(kube) as b:
+        cell = await a.sessions.acquire(AcquireRequest(ttl_seconds=0))
+        assert cell.lease is not None
+        sid = cell.lease.id
+        await eventually(lambda: (c := b.store.get("pool-0")) is not None and c.holds(sid))
+        kube.hold_watches()  # b's view lags from here on
+        reads = kube.count("GET")
+        await asyncio.gather(*(b.sessions.confirm(sid) for _ in range(50)))
+        assert kube.count("GET") == reads + 1  # a page load's worth of files, one read
+        await a.sessions.release(sid, ReleaseReason.API)
+        stale = b.store.get("pool-0")
+        assert stale is not None and stale.holds(sid)
+        await asyncio.sleep(0.25)
+        with pytest.raises(SessionNotFound):
+            await b.sessions.confirm(sid)
+
+
+async def test_every_pod_address_is_a_cell_peer(kube: FakeKube) -> None:
+    kube.add_pod("pool-0", pod_ip="10.1.0.5", pod_ips=("fd00::5",))
+    async with replica(kube) as a:
+        peers = a.store.peer_addresses()
+        # A dual-stack socket reports IPv4 peers as IPv4-mapped IPv6.
+        assert parse_ip("::ffff:10.1.0.5") in peers
+        assert parse_ip("fd00::5") in peers

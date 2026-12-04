@@ -82,7 +82,11 @@ class RecordingSocket:
 
 @asynccontextmanager
 async def replica(
-    kube: FakeKube, *, clock: Clock = utcnow, reap_interval: float = 3600.0
+    kube: FakeKube,
+    *,
+    clock: Clock = utcnow,
+    reap_interval: float = 3600.0,
+    release_wait: float = 10.0,
 ) -> AsyncIterator[Replica]:
     """One gateway replica's store and session service against the fake API."""
     api = KubeApi(aiohttp.ClientSession(), kube.url, kube.namespace, token=None)
@@ -93,7 +97,9 @@ async def replica(
         vnc_port=3000,
         backoff=Backoff(0.01, 0.05),
     )
-    sessions = SessionService(store, Metrics(), clock=clock, reap_interval=reap_interval)
+    sessions = SessionService(
+        store, Metrics(), clock=clock, reap_interval=reap_interval, release_wait=release_wait
+    )
     await store.start()
     await eventually(lambda: store.synced)
     await sessions.start()

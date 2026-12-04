@@ -13,18 +13,16 @@ evict what a newer observation installed.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
 
-from ..models import Cell, Lease, version_number
+from ..models import Cell, IPAddress, Lease, version_number
 
 log = logging.getLogger(__name__)
 
 # Called with (previous, current); either side is None when the cell appears or disappears.
 CellListener = Callable[[Cell | None, Cell | None], None]
-IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 SocketCloser = Callable[[], Awaitable[None]]
 
 
@@ -70,7 +68,8 @@ class CellStore(ABC):
 
     @abstractmethod
     def peer_addresses(self) -> frozenset[IPAddress]:
-        """The addresses cells connect from: the gateway refuses requests from them."""
+        """The addresses cells connect from, as parse_ip returns them: the gateway refuses
+        requests from them. Complete once `synced` is true; before that, nothing is trusted."""
 
     @property
     def synced(self) -> bool:

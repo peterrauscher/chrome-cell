@@ -21,11 +21,13 @@ from ..models import (
     POOL_LABEL,
     PROFILE_LABEL,
     Cell,
+    IPAddress,
     Lease,
     Profile,
     cell_of_session,
+    parse_ip,
 )
-from .base import CellStore, IPAddress, SocketCloser
+from .base import CellStore, SocketCloser
 from .kube_api import KubeApi, ResourceExpired
 from .selector import LabelSelector
 
@@ -82,11 +84,7 @@ class KubernetesCellStore(CellStore):
     def peer_addresses(self) -> frozenset[IPAddress]:
         generation, peers = self._peers
         if generation != self.generation:
-            peers = frozenset(
-                ipaddress.ip_address(cell.cdp_address.rsplit(":", 1)[0].strip("[]"))
-                for cell in self._cells.values()
-                if cell.cdp_address
-            )
+            peers = frozenset().union(*(cell.addresses for cell in self._cells.values()))
             self._peers = (self.generation, peers)
         return peers
 
@@ -176,6 +174,11 @@ class KubernetesCellStore(CellStore):
         ip = status.get("podIP") or ""
         host = f"[{ip}]" if ip and ipaddress.ip_address(ip).version == 6 else ip
         raw_lease = annotations.get(LEASE_ANNOTATION)
+        # Dual-stack pods list every address in podIPs; podIP is the first of them.
+        listed = [entry.get("ip") or "" for entry in status.get("podIPs") or ()]
+        addresses = frozenset(
+            address for text in (*listed, ip) if text and (address := parse_ip(text)) is not None
+        )
         return Cell(
             name=name,
             pool=labels.get(POOL_LABEL, ""),
@@ -184,18 +187,24 @@ class KubernetesCellStore(CellStore):
             ready=bool(ip) and status.get("phase") == "Running" and _condition_true(status),
             terminating=meta.get("deletionTimestamp") is not None,
             stopped=status.get("phase") in ("Failed", "Succeeded"),
-            profile=_profile(labels.get(PROFILE_LABEL)),
+            profile=_profile(labels.get(PROFILE_LABEL), pod.get("spec") or {}),
             leased=raw_lease is not None,
             lease=None if raw_lease is None else _parse_lease(name, raw_lease),
             uid=meta["uid"],
             version=meta["resourceVersion"],
+            addresses=addresses,
         )
 
 
-def _profile(label: str | None) -> Profile:
-    # No label: an ephemeral cell. Anything unexpected is treated as holding a profile, so an
-    # unscoped acquire never lands on someone's logins by mistake.
-    if label is None or label == Profile.EPHEMERAL:
+def _profile(label: str | None, spec: dict[str, Any]) -> Profile:
+    """Ephemeral must be proven: the label says so and the pod mounts no claim.
+
+    A mounted PersistentVolumeClaim is where a profile lives, whatever the label says. A missing
+    or unknown label counts as persistent, so an unscoped acquire never lands on someone's
+    logins by mistake (an older pod, a removed label).
+    """
+    claims = any("persistentVolumeClaim" in volume for volume in spec.get("volumes") or ())
+    if label == Profile.EPHEMERAL and not claims:
         return Profile.EPHEMERAL
     return Profile.PERSISTENT
 

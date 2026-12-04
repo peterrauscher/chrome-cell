@@ -10,7 +10,6 @@ process left in the browsers.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -20,8 +19,8 @@ import aiohttp
 from ..cdp.client import close_browser
 from ..cdp.discovery import browser_path, fetch_json
 from ..errors import GatewayError
-from ..models import STATIC_POOL, Cell, Lease, Profile
-from .base import CellGone, CellStore, Conflict, IPAddress, SocketCloser
+from ..models import STATIC_POOL, Cell, IPAddress, Lease, Profile, parse_ip
+from .base import CellGone, CellStore, Conflict, SocketCloser
 
 log = logging.getLogger(__name__)
 
@@ -145,19 +144,22 @@ class StaticCellStore(CellStore):
         return self._peers
 
     async def _probe_forever(self) -> None:
-        while True:
-            await self._resolve()
-            await asyncio.gather(*(self._check_safely(name) for name in self._endpoints))
-            self._synced.set()
-            await asyncio.sleep(self._probe_interval)
-
-    async def _resolve(self) -> None:
-        loop = asyncio.get_running_loop()
         hosts = {
             address.rsplit(":", 1)[0].strip("[]")
             for endpoints in self._endpoints.values()
             for address in (endpoints.cdp_address, endpoints.vnc_address)
         }
+        while True:
+            await self._resolve(hosts)
+            await asyncio.gather(*(self._check_safely(name) for name in self._endpoints))
+            # Synced means the peer guard knows every cell's address: until each host has
+            # resolved once, any client could be a cell.
+            if len(self._resolved) == len(hosts):
+                self._synced.set()
+            await asyncio.sleep(self._probe_interval)
+
+    async def _resolve(self, hosts: set[str]) -> None:
+        loop = asyncio.get_running_loop()
         for host in hosts:
             try:
                 infos = await loop.getaddrinfo(host, None)
@@ -167,7 +169,7 @@ class StaticCellStore(CellStore):
                 )
                 continue  # keep what it resolved to before
             self._resolved[host] = frozenset(
-                ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos
+                address for info in infos if (address := parse_ip(str(info[4][0]))) is not None
             )
         self._peers = frozenset().union(*self._resolved.values())
 

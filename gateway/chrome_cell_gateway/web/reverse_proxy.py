@@ -1,8 +1,11 @@
 """HTTP and WebSocket reverse proxy to a cell (desktop, DevTools frontend).
 
 Request headers are rebuilt at this boundary: hop-by-hop headers, credentials (`Authorization`,
-the gateway cookie, the token query), `Origin`, `Referer` and any client-supplied forwarding
-headers never reach a cell. The gateway sets `Host` and the `X-Forwarded-*` headers itself.
+every cookie, the token query), `Origin`, `Referer` and any client-supplied forwarding
+headers never reach a cell. No cookie is a cell's own, since responses cannot set one. The
+gateway sets `Host` and the `X-Forwarded-*` headers itself. Content a cell serves cannot
+register a service worker on the gateway's origin: worker script requests are refused, and
+`Service-Worker-Allowed` never reaches the browser.
 Bodies pass through as received: the server does not decompress requests (see app.py), so
 `Content-Encoding` and `Content-Length` still describe the bytes forwarded.
 """
@@ -21,9 +24,9 @@ from yarl import URL
 from ..cdp import forwardable_close_code
 from ..cdp.discovery import HEARTBEAT_SECONDS
 from ..closing import close_within
-from ..errors import UpstreamUnavailable
+from ..errors import Forbidden, UpstreamUnavailable
 from ..models import Cell
-from .auth import TOKEN_QUERY, without_gateway_cookie
+from .auth import TOKEN_QUERY
 from .views import PublicBase
 
 log = logging.getLogger(__name__)
@@ -47,6 +50,7 @@ _NOT_FORWARDED = _HOP_BY_HOP | {
     "origin",
     "referer",
     "authorization",
+    "cookie",
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",
@@ -58,6 +62,9 @@ _NOT_FORWARDED = _HOP_BY_HOP | {
     "sec-websocket-extensions",
     "sec-websocket-protocol",
 }
+# Content a cell serves must not set cookies on, or widen a worker's scope over, the
+# gateway's origin.
+_NOT_RETURNED = _HOP_BY_HOP | {"set-cookie", "service-worker-allowed"}
 # No total: responses may stream for long. A cell silent for a minute (headers included) is gone.
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=60)
 _HANDSHAKE_SECONDS = 10
@@ -82,7 +89,6 @@ def upstream_headers(request: web.Request, base: PublicBase, host: str) -> CIMul
         for k, v in request.headers.items()
         if k.lower() not in _NOT_FORWARDED and k.lower() not in named
     )
-    without_gateway_cookie(headers)
     headers["Host"] = host
     headers["X-Forwarded-For"] = request.remote or ""
     headers["X-Forwarded-Proto"] = base.http.scheme
@@ -91,8 +97,6 @@ def upstream_headers(request: web.Request, base: PublicBase, host: str) -> CIMul
 
 
 def _response_headers(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
-    """Hop-by-hop headers go, and so does Set-Cookie: content a cell serves must not be able
-    to plant or overwrite cookies on the gateway's origin."""
     named = {
         token.strip().lower()
         for value in headers.getall("Connection", ())
@@ -101,7 +105,7 @@ def _response_headers(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     return CIMultiDict(
         (k, v)
         for k, v in headers.items()
-        if k.lower() not in _HOP_BY_HOP and k.lower() not in named and k.lower() != "set-cookie"
+        if k.lower() not in _NOT_RETURNED and k.lower() not in named
     )
 
 
@@ -109,6 +113,9 @@ async def proxy_http(
     request: web.Request, http: aiohttp.ClientSession, url: URL, headers: CIMultiDict[str]
 ) -> web.StreamResponse:
     """Forward `request` and stream the answer back."""
+    if request.headers.get("Service-Worker", "").lower() == "script":
+        # A worker installed from a cell's page would outlive the lease on this origin.
+        raise Forbidden("cell content may not register service workers")
     try:
         upstream = await http.request(
             request.method,

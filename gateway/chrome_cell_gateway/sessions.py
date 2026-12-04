@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -48,6 +48,9 @@ _MAX_CONFLICTS = 8
 _SETTLE_DELAYS = (0.0, 2.0, 10.0, 30.0)
 # Long enough for every bounded close (closing.CLOSE_SECONDS per side) to finish.
 _CLOSE_WAIT_SECONDS = 3 * CLOSE_SECONDS
+# A DevTools frontend loads hundreds of files at once, each confirmed against the source of
+# truth: one read answers every confirmation of the same session for this long.
+_CONFIRM_SECONDS = 2.0
 CLOSE_SESSION_ENDED = 1000
 CLOSE_GOING_AWAY = 1001
 UNKNOWN_POOL = "unknown"
@@ -126,9 +129,12 @@ class _Target:
             reason=reason,
         )
 
-    def landed(self, cell: Cell, uid: str) -> bool:
-        """`cell` shows a delete of this lease on the pod `uid` went through."""
-        if not cell.terminating or cell.uid != uid:
+    def landed(self, cell: Cell | None, uid: str) -> bool:
+        """After a DELETE of pod `uid` whose answer was lost, the fresh read `cell` shows it
+        went through: that pod is gone (or replaced), or terminating with this lease on it."""
+        if cell is None or cell.uid != uid:
+            return True
+        if not cell.terminating:
             return False
         if self.lease_id is None:
             return cell.leased and cell.lease is None
@@ -173,6 +179,9 @@ class SessionService:
         # Close calls in flight, per (cell, owner), so a release can wait for them.
         self._closing: dict[tuple[str, Owner], set[asyncio.Task[None]]] = {}
         self._releases: dict[tuple[str, str], asyncio.Task[bool]] = {}
+        # Claims nobody will use, being ended: shutdown waits for them like for releases.
+        self._abandons: set[asyncio.Task[None]] = set()
+        self._confirmed: dict[str, tuple[float, asyncio.Task[Cell]]] = {}
         self._background: set[asyncio.Task[Any]] = set()
         self._reaper: asyncio.Task[None] | None = None
         self._refusing = False
@@ -183,15 +192,21 @@ class SessionService:
         self._reaper = asyncio.create_task(self._reap_forever(), name="lease-reaper")
 
     async def stop(self, grace: float = 5.0) -> None:
-        """Close every socket, give running releases `grace` seconds, cancel the rest."""
+        """Close every socket, give releases and abandoned claims `grace` seconds in all (the
+        releases those claims start included), cancel the rest."""
         if self._unsubscribe is not None:
             self._unsubscribe()
+            self._unsubscribe = None
         if self._reaper is not None:
             self._reaper.cancel()
         for entry in list(self._sockets.values()):
             self._revoke(entry, CLOSE_GOING_AWAY, "gateway shutting down")
-        if self._releases:
-            await asyncio.wait(list(self._releases.values()), timeout=grace)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
+        while (pending := {*self._releases.values(), *self._abandons}) and (
+            remaining := deadline - loop.time()
+        ) > 0:
+            await asyncio.wait(pending, timeout=remaining)
         closing = self._all_closing()
         for task in self._background:
             if task not in closing:
@@ -223,6 +238,27 @@ class SessionService:
         if cell is None or not cell.holds(session_id):
             raise SessionNotFound(f"no session {session_id}")
         return cell
+
+    async def confirm(self, session_id: str) -> Cell:
+        """`authorize`, with one read shared by every call within _CONFIRM_SECONDS of it.
+
+        For requests that carry a session's ticket: a stale cache must not let them through,
+        but a page load must not cost a read per file either.
+        """
+        now = asyncio.get_running_loop().time()
+        entry = self._confirmed.get(session_id)
+        if entry is None or now - entry[0] > _CONFIRM_SECONDS:
+            self._confirmed = {
+                sid: kept
+                for sid, kept in self._confirmed.items()
+                if now - kept[0] <= _CONFIRM_SECONDS
+            }
+            read = asyncio.create_task(self.authorize(session_id))
+            # Shared by callers that may all go away; nobody must be left with its error.
+            read.add_done_callback(lambda t: t.cancelled() or t.exception())
+            entry = (now, read)
+            self._confirmed[session_id] = entry
+        return await asyncio.shield(entry[1])
 
     # Commands
 
@@ -265,13 +301,12 @@ class SessionService:
     async def release(self, session_id: str, reason: ReleaseReason) -> None:
         """End the session. Raises SessionNotFound when it already ended.
 
-        A release that cannot finish within `release_wait`, its first read included, keeps
-        going in the background (if it started) and the caller gets StoreUnavailable.
+        The release starts at once and reads the cell itself. One that cannot finish within
+        `release_wait` keeps going in the background and the caller gets StoreUnavailable.
         """
+        task = self._start_release(_Target.ownership(session_id, _cell_name(session_id), reason))
         try:
             async with asyncio.timeout(self._release_wait):
-                cell = await self.authorize(session_id)
-                task = self._start_release(_Target.ownership(session_id, cell.name, reason))
                 ended = await asyncio.shield(task)
         except TimeoutError:
             raise StoreUnavailable("release still in progress; it continues") from None
@@ -358,6 +393,8 @@ class SessionService:
                     hint = "; idle cells with persistent profiles exist, but persistent pools "
                     hint += "must be requested by name"
                 raise NoCapacity(f"no idle cell{where}{hint}")
+            if self._refusing:  # refused while the claim was in flight: its wake-up is gone
+                raise ShuttingDown("the gateway is shutting down; retry elsewhere")
             await self._store.wait_for_change(generation, remaining)
 
     def _pool_label(self, pool: str | None) -> str:
@@ -409,7 +446,7 @@ class SessionService:
             except Exception as exc:
                 claimed = await self._settle(write, cell, lease, exc)
         except asyncio.CancelledError:
-            self._spawn(self._abandon(write, lease.id))
+            self._start_abandon(write, lease.id)
             raise
         log.info(
             "session acquired",
@@ -435,14 +472,21 @@ class SessionService:
         try:
             fresh = await self._store.fetch(cell.name)
         except Exception:
-            self._spawn(self._abandon(write, lease.id))
+            self._start_abandon(write, lease.id)
             raise StoreUnavailable(f"claim on {cell.name} has an unknown outcome") from error
         if fresh is not None and fresh.holds(lease.id):
             return fresh
         if fresh is not None and fresh.uid == cell.uid and fresh.version == cell.version:
             # Unchanged: the write may still land. Make sure it does not stay if it does.
-            self._spawn(self._abandon(write, lease.id))
+            self._start_abandon(write, lease.id)
         raise Conflict(cell.name)
+
+    def _start_abandon(self, write: asyncio.Future[Cell], lease_id: str) -> None:
+        # Registered before the write settles, so shutdown drains it even then.
+        task = asyncio.create_task(self._abandon(write, lease_id))
+        self._abandons.add(task)
+        task.add_done_callback(self._abandons.discard)
+        self._track(task)
 
     async def _abandon(self, write: asyncio.Future[Cell], lease_id: str) -> None:
         """Release a claim nobody will use, should it exist now or appear a little later."""
@@ -489,17 +533,17 @@ class SessionService:
     async def _release_until_done(self, target: _Target) -> bool:
         """Retry until the release lands or the lease is observed gone. True if we ended it."""
         backoff = Backoff()
-        deleting: str | None = None  # uid of the pod a DELETE may have been sent for
+        deleting: Cell | None = None  # the confirmed pod a DELETE may have been sent for
         while True:
             try:
                 cell = await self._store.fetch(target.name)
-                if deleting is not None and cell is not None and target.landed(cell, deleting):
+                if deleting is not None and target.landed(cell, deleting.uid):
                     # The DELETE went through but its answer was lost.
-                    self._released(cell, target)
+                    self._released(deleting, target)
                     return True
                 if cell is None or not target.holds(cell):
                     return False
-                deleting = cell.uid
+                deleting = cell
                 return await self._end(cell, target)
             except asyncio.CancelledError:
                 raise
@@ -607,6 +651,9 @@ class SessionService:
     # Socket internals
 
     def _on_cell_change(self, old: Cell | None, new: Cell | None) -> None:
+        ended = old.session if old is not None else None
+        if ended is not None and (new is None or not new.holds(ended.id)):
+            self._confirmed.pop(ended.id, None)
         name = new.name if new is not None else old.name if old is not None else ""
         entry = self._sockets.get(name)
         if entry is None:
@@ -682,9 +729,6 @@ class SessionService:
                     extra={"fields": {"session": session_id, "error": repr(exc)}},
                 )
                 await asyncio.sleep(1.0)
-
-    def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
-        self._track(asyncio.create_task(coro))
 
     def _track(self, task: asyncio.Task[Any]) -> None:
         self._background.add(task)

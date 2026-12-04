@@ -179,14 +179,24 @@ async def test_an_owner_release_never_inherits_a_reaper_verdict(kube: FakeKube) 
         assert kube.terminating("pool-0")
 
 
-async def test_a_delete_whose_answer_was_lost_counts_as_released(kube: FakeKube) -> None:
+@pytest.mark.parametrize("afterwards", ["terminating", "gone", "replaced"])
+async def test_a_delete_whose_answer_was_lost_counts_as_released(
+    kube: FakeKube, afterwards: str
+) -> None:
+    """Whatever the retry's read finds of the deleted pod, the release succeeded."""
     kube.add_pod("pool-0")
+    after = {"terminating": None, "gone": kube.finalize, "replaced": kube.recreate}[afterwards]
     async with replica(kube) as a:
         cell = await a.sessions.acquire(AcquireRequest())
         assert cell.lease is not None
-        kube.faults.append(Fault("DELETE", "500", commit=True))
+        kube.faults.append(Fault("DELETE", "500", commit=True, after_delete=after))
         await a.sessions.release(cell.lease.id, ReleaseReason.API)
-        assert kube.terminating("pool-0")
+        if afterwards == "terminating":
+            assert kube.terminating("pool-0")
+        elif afterwards == "gone":
+            assert "pool-0" not in kube.pods
+        else:  # the replacement is untouched
+            assert kube.lease_of("pool-0") is None and not kube.terminating("pool-0")
 
 
 async def test_shutdown_is_not_held_up_by_a_peer_that_stops_reading(kube: FakeKube) -> None:

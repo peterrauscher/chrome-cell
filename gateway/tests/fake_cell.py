@@ -21,6 +21,7 @@ from typing import Any
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
 
+FRONTEND_HTML = "<title>DevTools (fake cell frontend)</title>"
 APPSPOT = "https://chrome-devtools-frontend.appspot.com/serve_rev/@abc/inspector.html"
 
 
@@ -77,6 +78,7 @@ class FakeCell:
         self.app.router.add_get("/json/version", self._version)
         self.app.router.add_get("/json/list", self._list)
         self.app.router.add_get("/json", self._list)
+        self.app.router.add_get("/devtools/inspector.html", self._frontend)
         self.app.router.add_get("/devtools/{kind}/{id}", self._socket)
         self.app.router.add_route("*", "/desktop/{rest:.*}", self._desktop)
         self.server = TestServer(self.app, host=host)
@@ -244,6 +246,11 @@ class FakeCell:
         self.cookies = set()
         self.up = True
 
+    async def _frontend(self, request: web.Request) -> web.StreamResponse:
+        response = web.Response(text=FRONTEND_HTML, content_type="text/html")
+        response.headers["Service-Worker-Allowed"] = "/"
+        return response
+
     async def _desktop(self, request: web.Request) -> web.StreamResponse:
         self.desktop_requests.append(request)
         if request.headers.get("Upgrade", "").lower() == "websocket":
@@ -257,6 +264,7 @@ class FakeCell:
             return ws
         response = web.json_response({"path": request.path, "query": request.query_string})
         response.set_cookie("kasm", "viewer-" + request.headers.get("X-Viewer", "?"))
+        response.headers["Service-Worker-Allowed"] = "/"
         return response
 
     @staticmethod

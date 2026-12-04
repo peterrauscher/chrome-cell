@@ -70,8 +70,7 @@ async def session_devtools(request: web.Request) -> web.StreamResponse:
     if is_websocket(request):
         cell = await gateway.sessions.authorize(session_id)
         return await _proxy_cdp(request, gateway, cell, upstream_ws_url(cell, path))
-    # Static frontend files, a few hundred per load: the cache is enough to find the cell.
-    cell = await gateway.sessions.resolve(session_id)
+    cell = await _cell_for_http(request, gateway, session_id)
     url = reverse_proxy.upstream_url(f"http://{cell.cdp_address}", request, path)
     headers = reverse_proxy.upstream_headers(request, gateway.base(request), "localhost")
     return await reverse_proxy.proxy_http(request, gateway.http, url, headers)
@@ -139,7 +138,11 @@ async def cast(request: web.Request) -> web.StreamResponse:
 
 
 async def desktop_slash(request: web.Request) -> web.StreamResponse:
-    location = request.rel_url.with_path(request.rel_url.path + "/")
+    """KasmVNC lives under the slash. The auth middleware has already traded a `?token=` on a
+    page load; anything else keeps its query."""
+    base = _gateway(request).base(request)
+    prefix = base.http.path.rstrip("/")  # PUBLIC_URL may mount the gateway under a path
+    location = base.http.with_path(prefix + request.path + "/").with_query(request.query)
     raise web.HTTPPermanentRedirect(location)
 
 
@@ -152,16 +155,24 @@ async def desktop(request: web.Request) -> web.StreamResponse:
     gateway = _gateway(request)
     name = request.match_info["cell"]
     websocket = is_websocket(request)
+    ticket = request.get(TICKET)
     # A socket outlives the request, so it is bound to the cell's owner as the source of truth
-    # reports it, and closed when that owner changes.
-    cell = await gateway.store.fetch(name) if websocket else gateway.store.get(name)
+    # reports it, and closed when that owner changes. A ticket is good only while its session
+    # holds the cell, which the cache cannot vouch for either.
+    if websocket:
+        cell = await gateway.store.fetch(name)
+    elif ticket is not None:
+        try:
+            cell = await gateway.sessions.confirm(ticket.session)
+        except SessionNotFound:
+            raise Unauthorized("the ticket's session no longer holds this cell") from None
+    else:
+        cell = gateway.store.get(name)
     if cell is None:
         raise CellNotFound(f"no cell {name}")
     if cell.session is None:
         raise CellNotLeased(f"cell {name} has no session; acquire it to use its desktop")
-    ticket = request.get(TICKET)
     if ticket is not None and not cell.holds(ticket.session):
-        # The auth middleware checked the cache; a socket is checked against the source.
         raise Unauthorized("the ticket's session no longer holds this cell")
     if not cell.vnc_address:
         raise UpstreamUnavailable(f"cell {name} has no address yet")
@@ -190,6 +201,18 @@ async def desktop(request: web.Request) -> web.StreamResponse:
         return client
     finally:
         await close_within(upstream)
+
+
+async def _cell_for_http(request: web.Request, gateway: Gateway, session_id: str) -> Cell:
+    """The cell serving the DevTools frontend's files, a few hundred per load.
+
+    A ticket is good only while its session holds the cell: confirmed against the source of
+    truth (one read per couple of seconds). The gateway token is not bound to a session, so
+    the cache is enough to find the cell.
+    """
+    if request.get(TICKET) is not None:
+        return await gateway.sessions.confirm(session_id)
+    return await gateway.sessions.resolve(session_id)
 
 
 async def _proxy_cdp(
