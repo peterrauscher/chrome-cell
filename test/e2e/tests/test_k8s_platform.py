@@ -1,4 +1,5 @@
-"""Kubernetes install, pod security, network policy and disruption budget."""
+"""Kubernetes install, pod security, network policy in both directions, disruption budget and
+failure reporting."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ import statistics
 import textwrap
 from collections.abc import Callable
 
+import httpx
 import pytest
 
 from support.gateway import Gateway
@@ -15,10 +17,13 @@ from support.kube import (
     LEASED_LABEL,
     Kube,
     boot_seconds,
+    condition,
     condition_true,
+    is_ready,
     labels,
     name,
     terminating,
+    uids,
 )
 from support.stack import K8sStack
 from support.wait import until
@@ -27,6 +32,12 @@ pytestmark = pytest.mark.k8s
 
 # Pools from test/e2e/k8s/pools.yaml and the size each rests at.
 RESTING = {"basic": 2, "elastic": 1, "persistent": 1}
+# Bound for a pool to settle; a recycled cell on a busy laptop can take most of a minute.
+SETTLE = 240
+BUDGET = "chrome-cell-leased-cells"
+SANDBOXED = "sandboxed"
+# A public HTTPS address that needs no DNS outside the cluster.
+PUBLIC_URL = "https://1.1.1.1/cdn-cgi/trace"
 
 
 def test_install_converges(k8s: K8sStack, measure) -> None:
@@ -98,26 +109,39 @@ def test_network_policy(k8s: K8sStack) -> None:
 
 
 def test_leased_cells_resist_eviction(k8s: K8sStack, gateway_for: Callable[[str], Gateway]) -> None:
-    """The disruption budget refuses evicting a leased cell and allows evicting an idle one"""
+    """Evictions of leased cells are refused with 429, also beyond an autoscaled pool's
+    spec.replicas; an idle cell can be evicted"""
     kube = k8s.kube
-    gw = gateway_for("basic")
-    kube.settle("basic", RESTING["basic"], timeout=180)
-    session = gw.acquire()
-    leased = kube.pod(session["cell"])
-    assert leased is not None
-    assert labels(leased)[LEASED_LABEL] == "true"
+    elastic = gateway_for("elastic")
+    kube.settle("elastic", RESTING["elastic"], timeout=SETTLE)
+    (idle, _) = kube.settle("basic", RESTING["basic"], timeout=SETTLE)
+    sessions = [elastic.acquire(wait=SETTLE) for _ in range(3)]
+    # Autoscaling ignores spec.replicas (default 1): the budget must not count against it.
+    assert kube.pool("elastic")["spec"].get("replicas", 1) < len(sessions)
+    leased = {s["cell"]: kube.pod(s["cell"]) for s in sessions}
+    for pod in leased.values():
+        assert pod is not None and is_ready(pod)
+        assert labels(pod)[LEASED_LABEL] == "true"
 
-    refused = kube.evict(session["cell"])
-    assert refused.returncode != 0
-    assert "disruption budget" in refused.stderr or "429" in refused.stderr, refused.stderr
-    still = kube.pod(session["cell"])
-    assert still is not None and not terminating(still)
-    assert still["metadata"]["uid"] == leased["metadata"]["uid"]
-    assert gw.session(session["id"]) is not None
+    def budget_counts_them() -> bool:
+        status = kube.json("get", "pdb", BUDGET).get("status", {})
+        return status.get("currentHealthy", 0) >= len(sessions)
 
-    (idle,) = [p for p in kube.live_pods("basic") if name(p) != session["cell"]]
-    allowed = kube.evict(name(idle))
-    assert allowed.returncode == 0, allowed.stderr
+    until(budget_counts_them, timeout=60, what="the budget to count the leased cells")
+    allowed = kube.run("get", "pdb", BUDGET, "-o", "jsonpath={.status.disruptionsAllowed}")
+    assert allowed.stdout == "0"
+
+    for cell, pod in leased.items():
+        refused = kube.evict(cell)
+        assert refused.returncode != 0, f"evicting leased {cell} went through"
+        assert "TooManyRequests" in refused.stderr, refused.stderr  # HTTP 429
+        still = kube.pod(cell)
+        assert still is not None and not terminating(still), f"{cell} is being deleted"
+        assert still["metadata"]["uid"] == pod["metadata"]["uid"]
+    assert all(elastic.session(s["id"]) is not None for s in sessions)
+
+    evicted = kube.evict(name(idle))
+    assert evicted.returncode == 0, evicted.stderr
     until(
         lambda: (
             (p := kube.pod(name(idle))) is None or p["metadata"]["uid"] != idle["metadata"]["uid"]
@@ -125,8 +149,84 @@ def test_leased_cells_resist_eviction(k8s: K8sStack, gateway_for: Callable[[str]
         timeout=60,
         what=f"evicted {name(idle)} to go",
     )
-    gw.release(session["id"])
-    kube.settle("basic", RESTING["basic"], timeout=180)
+    for session in sessions:
+        elastic.release(session["id"])
+    kube.settle("elastic", RESTING["elastic"], timeout=SETTLE)
+    kube.settle("basic", RESTING["basic"], timeout=SETTLE)
+
+
+def test_cell_egress_is_public_only(k8s: K8sStack) -> None:
+    """A page in a cell resolves names but reaches neither the gateway, the Kubernetes API,
+    cloud metadata nor another cell"""
+    source, other = k8s.kube.settle("basic", RESTING["basic"], timeout=SETTLE)
+    cell = name(source)
+    # The probe itself works: the cell's own browser answers on loopback.
+    assert k8s.curl_from_cell(cell, "http://127.0.0.1:9223/json/version").status == "200"
+    for host in (
+        f"chrome-cell-gateway.{k8s.kube.namespace}.svc.cluster.local",
+        "kubernetes.default.svc.cluster.local",
+    ):
+        resolved = k8s.exec_in_cell(cell, "getent", "hosts", host)
+        assert resolved.returncode == 0 and resolved.stdout.strip(), (host, resolved.stderr)
+    blocked = {
+        "gateway Service": f"{k8s.gateway_url_from_cells()}/healthz",
+        "Kubernetes API": "https://kubernetes.default.svc/version",
+        "metadata endpoint": "http://169.254.169.254/latest/meta-data/",
+        "other cell's CDP": f"http://{other['status']['podIP']}:9223/json/version",
+    }
+    for what, url in blocked.items():
+        seen = k8s.curl_from_cell(cell, url)
+        assert not seen.answered, f"{cell} reached the {what}: {seen}"
+
+
+def test_cell_reaches_public_internet(k8s: K8sStack) -> None:
+    """A page in a cell reaches public HTTPS addresses (skipped when the host is offline)"""
+    try:
+        httpx.get(PUBLIC_URL, timeout=10)
+    except httpx.HTTPError as offline:
+        pytest.skip(f"the host cannot reach {PUBLIC_URL} either: {offline}")
+    (source, _) = k8s.kube.settle("basic", RESTING["basic"], timeout=SETTLE)
+    seen = k8s.curl_from_cell(name(source), PUBLIC_URL, max_time=20)
+    assert seen.status == "200", seen
+
+
+def test_failed_create_is_visible(k8s: K8sStack) -> None:
+    """A pool whose cells Pod Security rejects reports Ready=False CreateFailed, and the other
+    pools are undisturbed"""
+    kube = k8s.kube
+    before = {pool: uids(kube.settle(pool, size, timeout=SETTLE)) for pool, size in RESTING.items()}
+    kube.apply(json.dumps(_sandboxed_pool()))
+    try:
+
+        def create_failed() -> dict | None:
+            ready = condition(kube.pool(SANDBOXED), "Ready")
+            failed = ready and ready["status"] == "False" and ready["reason"] == "CreateFailed"
+            return ready if failed else None
+
+        ready = until(create_failed, timeout=120, what=f"{SANDBOXED} to report CreateFailed")
+        assert "PodSecurity" in ready["message"], ready
+        assert kube.pods(SANDBOXED) == []
+        for pool, size in RESTING.items():
+            assert uids(kube.settle(pool, size, timeout=60)) == before[pool], pool
+    finally:
+        kube.run("delete", "browserpool", SANDBOXED, "--ignore-not-found", "--wait=true")
+
+
+def _sandboxed_pool() -> dict:
+    """A pool asking for Chrome's sandbox, which needs a seccomp profile baseline forbids."""
+    return {
+        "apiVersion": "chrome-cell.peterrauscher.dev/v1alpha1",
+        "kind": "BrowserPool",
+        "metadata": {"name": SANDBOXED},
+        "spec": {
+            "replicas": 1,
+            "cell": {
+                "image": "ghcr.io/peterrauscher/chrome-cell:dev",
+                "chromeSandbox": True,
+                "resources": {"requests": {"cpu": "100m", "memory": "384Mi"}},
+            },
+        },
+    }
 
 
 def _probe_pod(pod_name: str, script: str, labels: dict[str, str]) -> dict:

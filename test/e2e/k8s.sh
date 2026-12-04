@@ -22,7 +22,8 @@ require_images cell gateway operator
 rm -rf "$ARTIFACTS"
 mkdir -p "$ARTIFACTS"
 
-export E2E_TARGET=k8s E2E_GATEWAY_URL="http://localhost:$PORT"
+# k3d publishes the gateway's NodePort on 127.0.0.1 only; `localhost` may try [::1] first.
+export E2E_TARGET=k8s E2E_GATEWAY_URL="http://127.0.0.1:$PORT"
 export E2E_POOL=basic E2E_POOL_SIZE=2
 export E2E_ARTIFACTS="$ARTIFACTS" E2E_KUBECONFIG="$KUBECONFIG_FILE" E2E_NAMESPACE=chrome-cell TAG
 

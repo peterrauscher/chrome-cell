@@ -20,7 +20,8 @@ require_images cell gateway
 rm -rf "$ARTIFACTS"
 mkdir -p "$ARTIFACTS"
 
-export E2E_TARGET=compose E2E_GATEWAY_URL="http://localhost:$PORT"
+# The gateway port is published on 127.0.0.1 only (GATEWAY_BIND); `localhost` may try [::1] first.
+export E2E_TARGET=compose E2E_GATEWAY_URL="http://127.0.0.1:$PORT"
 E2E_TOKEN="$(random_token)"
 export E2E_TOKEN GATEWAY_TOKEN="$E2E_TOKEN" GATEWAY_PORT="$PORT"
 export E2E_POOL=default E2E_POOL_SIZE=2

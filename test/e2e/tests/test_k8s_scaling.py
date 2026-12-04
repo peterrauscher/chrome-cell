@@ -1,4 +1,4 @@
-"""Autoscaling, recycling and rollouts never touch a leased cell."""
+"""Autoscaling, recycling, rollouts and gateway loss never touch a leased cell."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import uuid
 from collections.abc import Callable
 
 import pytest
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from support.cdp import Cdp
 from support.gateway import Gateway
 from support.kube import (
+    GATEWAY_SELECTOR,
     TEMPLATE_HASH,
     Kube,
     boot_seconds,
@@ -20,9 +22,11 @@ from support.kube import (
     condition_true,
     is_ready,
     labels,
+    lease,
     name,
     observed_counts,
     status_counts,
+    terminating,
     uids,
 )
 from support.pages import marker_page
@@ -116,47 +120,77 @@ def test_elastic_pool_grows_and_shrinks(
     assert first["metadata"]["uid"] not in uids(pods).values()
 
 
-def test_scale_down_spares_leased_cell(
+def test_leased_cell_survives_operator_and_gateway_churn(
     k8s: K8sStack, gateway_for: Callable[[str], Gateway]
 ) -> None:
-    """Scale-down removes idle cells around a leased high ordinal, whose CDP keeps working"""
+    """A leased cell keeps its pod and a working CDP session through scale-down, a rollout and
+    the loss of every gateway pod"""
     kube = k8s.kube
     gw = gateway_for(ELASTIC)
     kube.settle(ELASTIC, 1, timeout=SETTLE)
     sessions = [gw.acquire(wait=SETTLE) for _ in range(3)]
     keep = max(sessions, key=lambda s: ordinal_of(s["cell"]))
-    assert ordinal_of(keep["cell"]) > 0, "the kept session sits above the lowest ordinal"
-    keep_uid = kube.pod(keep["cell"])["metadata"]["uid"]
+    kept_pod = kube.pod(keep["cell"])
+    assert kept_pod is not None
+    revision = uuid.uuid4().hex[:8]
+    cdp = Cdp(keep["cdpUrl"], gw.auth)
+    try:
+        cdp.open_page(marker_page("held"))
 
-    with Cdp(keep["cdpUrl"], gw.auth) as cdp:
-        page = cdp.open_page(marker_page("held-high"))
+        def intact(step: str) -> None:
+            pod = kube.pod(keep["cell"])
+            assert pod is not None and not terminating(pod), f"{step}: the leased cell is going"
+            assert pod["metadata"]["uid"] == kept_pod["metadata"]["uid"], f"{step}: replaced"
+            assert lease(pod)["id"] == keep["id"], f"{step}: the lease changed"
+            assert "held" in _titles(cdp), f"{step}: CDP lost the page"
+
+        # Scale-down: two sessions end, so demand drops to the leased cell plus one idle.
+        until(lambda: _desired(kube) == 3, timeout=60, what=f"{ELASTIC} to want three cells")
         for session in sessions:
             if session is not keep:
                 gw.release(session["id"])
 
-        def leased_cell_intact() -> None:
-            pod = kube.pod(keep["cell"])
-            assert pod is not None, "the leased cell was deleted"
-            assert pod["metadata"]["uid"] == keep_uid, "the leased cell was replaced"
-            assert cdp.evaluate(page, "document.title") == "held-high"
+        def shrunk() -> bool:
+            intact("scale-down")
+            live = kube.live_pods(ELASTIC)
+            return _desired(kube) == 2 and len(live) == 2 and all(is_ready(p) for p in live)
 
-        # Cap the pool at one cell: the leased cell alone fills it, so the idle cells must go.
-        _set_max_replicas(kube, 1)
-        try:
+        until(shrunk, timeout=SETTLE, what=f"{ELASTIC} to shrink around the leased cell")
 
-            def shrunk() -> bool:
-                leased_cell_intact()
-                live = kube.live_pods(ELASTIC)
-                return [name(p) for p in live] == [keep["cell"]] and kube.pool(ELASTIC)[
-                    "status"
-                ].get("desiredReplicas") == 1
+        # Rollout: the idle cell moves to the new template; the leased one waits for release.
+        kube.merge_patch(
+            "browserpool",
+            ELASTIC,
+            {"spec": {"cell": {"env": [{"name": "E2E_REVISION", "value": revision}]}}},
+        )
 
-            until(shrunk, timeout=SETTLE, what=f"{ELASTIC} to shrink to its leased cell")
-            # Sparse ordinals: the only cell left is the high one the session holds.
-            leased_cell_intact()
-        finally:
-            gw.release(keep["id"])
-            _set_max_replicas(kube, 3)
+        def rolled() -> bool:
+            intact("rollout")
+            others = [p for p in kube.pods(ELASTIC) if name(p) != keep["cell"]]
+            up_to_date = condition(kube.pool(ELASTIC), "UpToDate") or {}
+            return (
+                len(others) == 1
+                and _env(others[0]).get("E2E_REVISION") == revision
+                and is_ready(others[0])
+                and up_to_date.get("reason") == "OutdatedCellsLeased"
+            )
+
+        until(rolled, timeout=SETTLE, what="the idle cell to run the new template")
+        assert "E2E_REVISION" not in _env(kube.pod(keep["cell"]))
+
+        # Gateway loss: every replica goes, the socket with it; the session does not.
+        old = {name(p) for p in kube.gateway_pods()}
+        kube.run("delete", "pod", "-l", GATEWAY_SELECTOR, "--wait=false")
+        with pytest.raises(ConnectionClosed):
+            while True:
+                cdp.ws.recv(timeout=60)
+        cdp.close()
+        cdp = _reconnect_through_gateway_loss(kube, keep["cdpUrl"], gw, old)
+        intact("gateway loss")
+    finally:
+        cdp.close()
+    gw.release(keep["id"])
+    kube.run("rollout", "status", "deployment/chrome-cell-gateway", "--timeout=180s")
     kube.settle(ELASTIC, 1, timeout=SETTLE)
 
 
@@ -221,11 +255,45 @@ def ordinal_of(cell: str) -> int:
     return int(cell.rsplit("-", 1)[1])
 
 
-def _set_max_replicas(kube: Kube, max_replicas: int) -> None:
-    patch = {"spec": {"autoscaling": {"maxReplicas": max_replicas}}}
-    kube.merge_patch("browserpool", ELASTIC, patch)
+def _desired(kube: Kube) -> int | None:
+    return kube.pool(ELASTIC)["status"].get("desiredReplicas")
+
+
+def _titles(cdp: Cdp) -> set[str]:
+    return {page["title"] for page in cdp.pages()}
+
+
+def _connect(url: str, gw: Gateway) -> Cdp | None:
+    """A CDP connection, or None while no gateway replica accepts it yet."""
+    try:
+        return Cdp(url, gw.auth)
+    except (OSError, InvalidHandshake):
+        return None
 
 
 def _env(pod: dict) -> dict[str, str]:
     (chrome,) = [c for c in pod["spec"]["containers"] if c["name"] == "chrome"]
     return {e["name"]: e.get("value", "") for e in chrome.get("env", [])}
+
+
+def _reconnect_through_gateway_loss(kube: Kube, url: str, gw: Gateway, old: set[str]) -> Cdp:
+    """Reconnect at once, as an agent would, and return a connection on a new replica.
+
+    While no replica is ready the Service may still route to a terminating one, which must
+    refuse the upgrade or close the socket with a close frame, never leave it hanging.
+    """
+    cdp = until(lambda: _connect(url, gw), timeout=SETTLE, what="CDP through the Service",
+                interval=1)  # fmt: skip
+
+    def replaced() -> bool:
+        pods = kube.json("get", "pods", "-l", GATEWAY_SELECTOR)["items"]
+        return not old & {name(p) for p in pods} and len(kube.gateway_pods()) == 2
+
+    until(replaced, timeout=SETTLE, what="the gateway to be replaced", interval=1)
+    try:
+        cdp.pages()
+    except ConnectionClosed as closed:
+        assert closed.rcvd is not None, "a replica dropped the socket without a close frame"
+        cdp.close()
+        cdp = until(lambda: _connect(url, gw), timeout=60, what="CDP on a new replica", interval=1)
+    return cdp

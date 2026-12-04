@@ -14,7 +14,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .kube import CELL_SELECTOR, GATEWAY_SELECTOR, OPERATOR_SELECTOR, Kube
+from .kube import (
+    CELL_SELECTOR,
+    GATEWAY_SELECTOR,
+    OPERATOR_SELECTOR,
+    Kube,
+    is_ready,
+    terminating,
+)
+from .wait import WaitTimeout, until
 
 Json = dict[str, Any]
 
@@ -26,13 +34,48 @@ IMAGES = {
 }
 
 
-def _run(args: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str]:
+Completed = subprocess.CompletedProcess[str]
+
+
+def _run(args: list[str], timeout: float = 60) -> Completed:
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def _write(path: Path, result: subprocess.CompletedProcess[str]) -> None:
+def _write(path: Path, result: Completed) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(result.stdout + (f"\n--- stderr ---\n{result.stderr}" if result.stderr else ""))
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """What a curl from inside a cell saw. `status` is "000" when nothing answered."""
+
+    status: str
+    body: str
+    error: str
+
+    @property
+    def answered(self) -> bool:
+        return self.status != "000"
+
+
+def _chrome_versions(stack: Stack, cells: list[str]) -> dict[str, str]:
+    """Browser version reported by each of `cells`, "unknown" for one that stays silent.
+
+    The last release of the run may still be restarting a static cell's browser (about 1.3 s).
+    """
+
+    def version(cell: str) -> str | None:
+        result = stack.exec_in_cell(cell, "curl", "-fsS", "http://127.0.0.1:9223/json/version")
+        return json.loads(result.stdout)["Browser"] if result.returncode == 0 else None
+
+    versions = {}
+    for cell in cells:
+        try:
+            versions[cell] = until(lambda c=cell: version(c), timeout=30, what=f"{cell} to answer")
+        except WaitTimeout:
+            versions[cell] = "unknown"
+    return versions
 
 
 @dataclass(frozen=True)
@@ -58,6 +101,28 @@ class Stack(ABC):
     @abstractmethod
     def chrome_versions(self) -> dict[str, str]:
         """Browser version reported by each running cell."""
+
+    @abstractmethod
+    def gateway_url_from_cells(self) -> str:
+        """The gateway's URL as a cell would address it on the stack's own network."""
+
+    @abstractmethod
+    def exec_in_cell(self, cell: str, *argv: str, timeout: float = 60) -> Completed:
+        """Run `argv` inside the browser container of `cell` (a cell name, as the API uses)."""
+
+    def curl_from_cell(self, cell: str, url: str, *options: str, max_time: int = 5) -> Fetched:
+        """GET `url` with curl from inside `cell`, as a page in that cell's browser could.
+
+        TLS is not verified: these probes ask whether anything answers, not who.
+        """
+        result = self.exec_in_cell(
+            cell,
+            "curl", "-sS", "-k", "--max-time", str(max_time), "-w", "\n%{http_code}",
+            *options, url,
+            timeout=max_time + 60,
+        )  # fmt: skip
+        body, _, status = result.stdout.rpartition("\n")
+        return Fetched(status=status.strip() or "000", body=body, error=result.stderr.strip())
 
     def images(self) -> dict[str, Json]:
         """Identity of the local images the stack runs, as Docker knows them."""
@@ -105,15 +170,14 @@ class ComposeStack(Stack):
         _write(dest / "ps.txt", self.compose("ps", "--all"))
 
     def chrome_versions(self) -> dict[str, str]:
-        versions = {}
-        for service in self.cell_services():
-            result = self.compose(
-                "exec", "-T", service, "curl", "-fsS", "http://127.0.0.1:9223/json/version"
-            )
-            versions[service] = (
-                json.loads(result.stdout)["Browser"] if result.returncode == 0 else "unknown"
-            )
-        return versions
+        return _chrome_versions(self, self.cell_services())
+
+    def gateway_url_from_cells(self) -> str:
+        return "http://gateway:8080"
+
+    def exec_in_cell(self, cell: str, *argv: str, timeout: float = 60) -> Completed:
+        # Static cells are named after their compose services.
+        return self.compose("exec", "-T", cell, *argv, timeout=timeout)
 
 
 @dataclass(frozen=True)
@@ -162,18 +226,16 @@ class K8sStack(Stack):
         )
 
     def chrome_versions(self) -> dict[str, str]:
-        versions = {}
-        for pod in self._pods(CELL_SELECTOR):
-            name = pod["metadata"]["name"]
-            result = self.kube.run(
-                "exec", name, "-c", "chrome", "--",
-                "curl", "-fsS", "http://127.0.0.1:9223/json/version",
-                check=False,
-            )  # fmt: skip
-            versions[name] = (
-                json.loads(result.stdout)["Browser"] if result.returncode == 0 else "unknown"
-            )
-        return versions
+        # Cells still booting or terminating after the last recycle have no browser to ask.
+        ready = [p for p in self._pods(CELL_SELECTOR) if is_ready(p) and not terminating(p)]
+        return _chrome_versions(self, [p["metadata"]["name"] for p in ready])
+
+    def gateway_url_from_cells(self) -> str:
+        return f"http://chrome-cell-gateway.{self.kube.namespace}.svc:8080"
+
+    def exec_in_cell(self, cell: str, *argv: str, timeout: float = 60) -> Completed:
+        return self.kube.run("exec", cell, "-c", "chrome", "--", *argv, timeout=timeout,
+                             check=False)  # fmt: skip
 
     def pod_images(self) -> dict[str, str]:
         """Image digest each running container resolved to inside the cluster."""

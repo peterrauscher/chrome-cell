@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +17,13 @@ from playwright.sync_api import Playwright
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
+from support.cast import next_message, open_cast, take_control
 from support.cdp import Cdp
-from support.gateway import Gateway
+from support.gateway import TICKET_COOKIE, Gateway, trade_token_for_ticket
 from support.kube import uids
 from support.pages import marker_page, read_state, store_state
 from support.stack import K8sStack, Stack
-from support.wait import holds
+from support.wait import holds, until
 
 Json = dict[str, Any]
 
@@ -142,11 +146,12 @@ def test_unknown_pool_has_no_capacity(gw: Gateway) -> None:
 
 
 def test_cells_api(gw: Gateway) -> None:
-    """Cells report idle/leased state and carry their session while leased"""
+    """Cells report idle/leased state and profile kind, and carry their session while leased"""
     session = gw.acquire(holder="cells-api", metadata={"run": "e2e"})
     cell = gw.cell(session["cell"])
-    assert set(cell) == {"name", "pool", "state", "ready", "session"}
+    assert set(cell) == {"name", "pool", "profile", "state", "ready", "session"}
     assert (cell["state"], cell["ready"]) == ("leased", True)
+    assert cell["profile"] == "ephemeral"
     assert cell["session"]["id"] == session["id"]
     assert cell["session"]["metadata"] == {"run": "e2e"}
     others = [c for c in gw.cells() if c["name"] != session["cell"]]
@@ -158,8 +163,9 @@ def test_cells_api(gw: Gateway) -> None:
 
 
 def test_devtools_frontend(stack: Stack, gw: Gateway) -> None:
-    """devtoolsFrontendUrl points at the gateway, which serves DevTools in its own cookie zone"""
-    session = gw.acquire()
+    """devtoolsFrontendUrl points at the gateway, which serves DevTools behind a ticket that
+    opens only that session's DevTools"""
+    session, other = gw.acquire(), gw.acquire()
     with Cdp(session["cdpUrl"], gw.auth) as cdp:
         target = cdp.call("Target.createTarget", {"url": marker_page("inspect-me")})["targetId"]
         listing = gw.get(f"/v1/sessions/{session['id']}/json/list").json()
@@ -172,69 +178,134 @@ def test_devtools_frontend(stack: Stack, gw: Gateway) -> None:
     assert page.status_code == 200
     assert "text/html" in page.headers["Content-Type"]
 
-    # A browser tab opened with ?token= trades it for a cookie scoped to this session's DevTools.
-    zone = f"{prefix}devtools/"
+    # A browser tab opened with ?token= trades it for a ticket scoped to this session's DevTools.
+    ticket, entry_page = trade_token_for_ticket(gw, str(frontend))
+    location = entry_page.url.join(entry_page.headers["Location"])
+    assert location.path == frontend.path
+    assert "token" not in location.params
+    cookie = entry_page.headers["Set-Cookie"]
+    assert cookie.startswith(f"{TICKET_COOKIE}="), cookie
+    assert f"Path={prefix}devtools/" in cookie
+    assert gw.token not in cookie
     with httpx.Client(base_url=stack.gateway_url, timeout=30) as browser:
-        entry_page = browser.get(frontend.copy_add_param("token", gw.token))
-        assert entry_page.status_code == 303, entry_page.text
-        location = entry_page.url.join(entry_page.headers["Location"])
-        assert location.path == frontend.path
-        assert "token" not in location.params
-        assert f"Path={zone}" in entry_page.headers["Set-Cookie"]
-        assert browser.get(location).status_code == 200
-        # The cookie opens nothing outside that zone.
-        token_cookie = {"Cookie": f"chrome_cell_token={gw.token}"}
-        assert browser.get(prefix.rstrip("/"), headers=token_cookie).status_code == 401
+        with_ticket = {"Cookie": f"{TICKET_COOKIE}={ticket}"}
+        assert browser.get(location, headers=with_ticket).status_code == 200
+        # The ticket opens nothing outside that zone.
+        for path in (
+            prefix.rstrip("/"),
+            f"{prefix}json/list",
+            f"/v1/sessions/{other['id']}/devtools/{frontend.path.rsplit('/', 1)[1]}",
+            f"/desktop/{session['cell']}/",
+            "/v1/sessions",
+        ):
+            assert browser.get(path, headers=with_ticket).status_code == 401, path
 
 
-def test_cast_renews_only_under_human_lock(stack: Stack, gw: Gateway, idle_timeout: float) -> None:
-    """A watching cast does not keep a session alive; a cast under a human lock does"""
-    watched = gw.acquire(ttlSeconds=3)
-    cast_url = f"{gw.ws_url}/v1/sessions/{watched['id']}/cast"
-    with connect(cast_url, additional_headers=gw.auth, max_size=None):
-        gw.wait_released(watched["id"], timeout=30)
-    gw.wait_idle(stack.pool_size, idle_timeout)
-
-    steered = gw.acquire(ttlSeconds=3)
-    cast_url = f"{gw.ws_url}/v1/sessions/{steered['id']}/cast"
-    with connect(cast_url, additional_headers=gw.auth, max_size=None) as cast:
-        cast.send(json.dumps({"type": "lock", "holder": "e2e-human"}))
-        holds(
-            lambda: gw.session(steered["id"]) is not None, duration=15, what="the steered session"
-        )
-        cast.send(json.dumps({"type": "unlock"}))
-        gw.wait_released(steered["id"], timeout=30)
-    gw.wait_idle(stack.pool_size, idle_timeout)
+# Renewal scenarios lease for a few seconds. An unrenewed lease ends within its TTL plus one
+# reaper period (5 s); the rest is slack for a loaded machine. A renewed one must outlive five
+# TTLs, far past any unrenewed expiry.
+TTL = 3
+EXPIRY_DEADLINE = 20
+RENEWED_FOR = 5 * TTL
 
 
-def test_ttl_expiry_frees_the_cell(stack: Stack, gw: Gateway, idle_timeout: float) -> None:
-    """A session with no attached socket expires after its TTL and its cell becomes idle"""
-    session = gw.acquire(ttlSeconds=3)
-    assert session["ttlSeconds"] == 3
+@contextmanager
+def _attached(gw: Gateway, session: Json, attachment: str) -> Iterator[None]:
+    """Keep one kind of socket attached to the session while the block runs."""
+    if attachment == "nothing":
+        yield
+    elif attachment == "agent-cdp":
+        with Cdp(session["cdpUrl"], gw.auth) as cdp:
+            assert "product" in cdp.call("Browser.getVersion")
+            yield
+    else:
+        with open_cast(gw, session["id"]) as cast:
+            next_message(cast, "hello")
+            if attachment == "human-lock-cast":
+                take_control(cast)
+            yield
+
+
+@pytest.mark.parametrize(
+    ("attachment", "renews"),
+    [
+        ("nothing", False),
+        ("watching-cast", False),
+        ("human-lock-cast", True),
+        ("agent-cdp", True),
+    ],
+)
+def test_renewal_rule(
+    stack: Stack, gw: Gateway, idle_timeout: float, attachment: str, renews: bool
+) -> None:
+    """Only an agent socket, or a cast under a human lock, renews a lease; watching never does"""
+    session = gw.acquire(ttlSeconds=TTL)
+    assert (session["ttlSeconds"], session["lock"]) == (TTL, "agent")
     assert session["expiresAt"] is not None
-    # TTL plus the reaper's 5 s period, with slack for a loaded machine.
-    gw.wait_released(session["id"], timeout=30)
+    began = time.monotonic()
+    with _attached(gw, session, attachment):
+        if renews:
+            holds(
+                lambda: gw.session(session["id"]) is not None,
+                duration=RENEWED_FOR,
+                what=f"the session with {attachment} attached",
+            )
+            renewed = gw.session(session["id"])
+            assert renewed is not None
+            assert renewed["expiresAt"] > session["expiresAt"]
+        else:
+            gw.wait_released(session["id"], timeout=EXPIRY_DEADLINE)
+            assert time.monotonic() - began >= TTL - 1, "the lease ended before its TTL"
+    # Once the renewing socket is gone, the lease runs out like any other.
+    gw.wait_released(session["id"], timeout=EXPIRY_DEADLINE)
     gw.wait_idle(stack.pool_size, idle_timeout)
 
 
-def test_attached_socket_outlives_ttl(stack: Stack, gw: Gateway, idle_timeout: float) -> None:
-    """An attached CDP socket renews its lease past the TTL; closing it lets the lease expire"""
-    session = gw.acquire(ttlSeconds=3)
-    with Cdp(session["cdpUrl"], gw.auth) as cdp:
-        page = cdp.open_page(marker_page("kept-alive"))
-        # Four TTLs plus two reaper periods: an unrenewed lease would be gone by then.
-        holds(lambda: gw.session(session["id"]) is not None, duration=15, what="the session")
-        assert cdp.evaluate(page, "document.title") == "kept-alive"
-        renewed = gw.session(session["id"])
-        assert renewed is not None
-        assert renewed["expiresAt"] > session["expiresAt"]
-    gw.wait_released(session["id"], timeout=30)
-    gw.wait_idle(stack.pool_size, idle_timeout)
+def test_abandoned_wait_leaves_no_orphan(stack: Stack, gw: Gateway, idle_timeout: float) -> None:
+    """A client that gives up while waiting for a cell leaves no session behind when one frees"""
+    held = [gw.acquire() for _ in range(stack.pool_size)]
+    with _raw_acquire(gw, {"pool": gw.pool, "wait": 120, "holder": "gave-up"}) as waiting:
+        # The pool is full, so the gateway holds the request open.
+        holds(lambda: _unanswered(waiting), duration=2, what="the waiting acquire")
+    # The client has hung up. Freeing a cell must not hand it to the abandoned request.
+    gw.release(held[0]["id"])
+    gw.wait_idle(1, idle_timeout)
+    still_held = {s["id"] for s in held[1:]}
+    holds(
+        lambda: {s["id"] for s in gw.sessions()} == still_held and len(gw.idle_cells()) >= 1,
+        duration=5,
+        what="the freed cell staying idle with no session for the abandoned request",
+    )
+
+
+@contextmanager
+def _raw_acquire(gw: Gateway, body: Json) -> Iterator[socket.socket]:
+    """POST /v1/sessions on a bare socket the caller can drop mid-request (closed on exit)."""
+    url = httpx.URL(gw.url)
+    payload = json.dumps(body).encode()
+    head = (
+        f"POST /v1/sessions HTTP/1.1\r\nHost: {url.host}:{url.port}\r\n"
+        f"Authorization: Bearer {gw.token}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n\r\n"
+    )
+    with socket.create_connection((url.host, url.port), timeout=10) as sock:
+        sock.sendall(head.encode() + payload)
+        yield sock
+
+
+def _unanswered(sock: socket.socket) -> bool:
+    """True while the server has neither answered nor closed the connection."""
+    sock.settimeout(0.2)
+    try:
+        sock.recv(1, socket.MSG_PEEK)
+    except TimeoutError:
+        return True
+    return False
 
 
 @pytest.mark.compose
 def test_release_restarts_the_browser(
-    stack: Stack, gw: Gateway, playwright: Playwright, idle_timeout: float
+    stack: Stack, gw: Gateway, playwright: Playwright, idle_timeout: float, measure
 ) -> None:
     """Releasing a static cell restarts its browser: no tabs, cookies or storage carry over"""
     session = gw.acquire()
@@ -251,6 +322,7 @@ def test_release_restarts_the_browser(
             for n in range(2):
                 context.new_page().goto(marker_page(f"leftover-{n}"))
             assert desktop.recv(timeout=30)[:4] == b"RFB "
+            released = time.monotonic()
             gw.release(session["id"])
             # Release closes every socket of the cell, the desktop's included.
             with pytest.raises(ConnectionClosed):
@@ -259,6 +331,9 @@ def test_release_restarts_the_browser(
         finally:
             browser.close()
 
+    until(lambda: gw.cell_state(cell) == "idle", timeout=idle_timeout, what=f"{cell} to idle")
+    measure("release_to_idle_seconds", time.monotonic() - released, "s",
+            note="static cell: release until the restarted browser is leasable")  # fmt: skip
     again = gw.acquire(cell=cell, wait=idle_timeout)
     listing = gw.get(f"/v1/sessions/{again['id']}/json/list").json()
     assert [t["url"] for t in listing if t["type"] == "page"] == ["about:blank"], listing

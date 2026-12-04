@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from http.cookies import SimpleCookie
 from typing import Any
 
 import httpx
@@ -10,6 +11,9 @@ import httpx
 from .wait import until
 
 Json = dict[str, Any]
+
+# The cookie a browser carries in a desktop or DevTools zone: a per-session ticket.
+TICKET_COOKIE = "chrome_cell_ticket"
 
 
 class Gateway:
@@ -35,10 +39,13 @@ class Gateway:
         return self.http.get(path, **kwargs)
 
     def try_acquire(self, timeout: float = 30, **body: Any) -> httpx.Response:
-        """POST /v1/sessions; `pool` defaults to this client's pool, `holder` to "e2e"."""
+        """POST /v1/sessions; `pool` defaults to this client's pool (`pool=None` sends an
+        unscoped acquire), `holder` to "e2e"."""
         body.setdefault("holder", "e2e")
         if "cell" not in body:
             body.setdefault("pool", self.pool)
+        if body.get("pool", "") is None:
+            del body["pool"]
         wait = float(body.get("wait", 0))
         response = self.http.post("/v1/sessions", json=body, timeout=timeout + wait)
         if response.status_code == 201:
@@ -128,3 +135,13 @@ class Gateway:
         for session_id in created:
             response = http.delete(f"/v1/sessions/{session_id}")
             assert response.status_code in (204, 404), response.text
+
+
+def trade_token_for_ticket(gw: Gateway, url: str) -> tuple[str, httpx.Response]:
+    """Open a zone page (a desktop or DevTools URL) with `?token=`, as the dashboard's new tab
+    does; return the ticket the gateway set and its 303 answer."""
+    entry = httpx.URL(gw.url).join(url).copy_add_param("token", gw.token)
+    response = httpx.get(entry, timeout=30)
+    assert response.status_code == 303, response.text
+    cookie = SimpleCookie(response.headers["Set-Cookie"])
+    return cookie[TICKET_COOKIE].value, response
