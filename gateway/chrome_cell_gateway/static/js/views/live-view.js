@@ -6,6 +6,7 @@ import { CastClient } from "../cast.js";
 import { h } from "../dom.js";
 import { FrameRenderer } from "../frames.js";
 import { InputForwarder, IS_MAC } from "../input.js";
+import { startTicker } from "../time.js";
 
 const STATUS_TEXT = {
   connecting: "Connecting to the session…",
@@ -193,12 +194,23 @@ export function controlPanel(view, { compact = false } = {}) {
     const human = session?.lock === "human";
     const usable = view.state === "live" && session;
     element.dataset.lock = human ? "human" : "agent";
+    const byHand = session?.holder === DASHBOARD_HOLDER;
     if (human) {
       const holder = session.lockHolder;
       const who = holder && holder !== DASHBOARD_HOLDER ? ` (${holder})` : "";
       title.textContent = `Human in control${who}`;
       // Constant text: copy that changed with focus moved the button between press and release.
-      detail.textContent = `The agent waits. While the page has focus, keys, clicks, wheel and paste go to it; Shift+Esc releases the keyboard.${IS_MAC ? " ⌘ acts as Ctrl." : ""}`;
+      detail.textContent = `${byHand ? "The cell stays leased while this view is open." : "The agent waits."} While the page has focus, keys, clicks, wheel and paste go to it; Shift+Esc releases the keyboard.${IS_MAC ? " ⌘ acts as Ctrl." : ""}`;
+    } else if (byHand && session.expiresAt) {
+      // A lease renews only for an attached agent or a human holding the lock with a cast
+      // open; a hand-opened cell handed back has neither, so say when it ends.
+      title.textContent = "Handed back";
+      detail.replaceChildren(
+        "You opened this cell by hand. Unless an agent attaches, it ends in ",
+        h("span", { class: "num", "data-until": session.expiresAt }),
+        ". Take control to keep it.",
+      );
+      startTicker(detail);
     } else {
       title.textContent = "Agent in control";
       detail.textContent = "You are watching. Take control to type and click; the agent pauses meanwhile.";

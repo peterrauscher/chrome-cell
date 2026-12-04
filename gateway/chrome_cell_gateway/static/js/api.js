@@ -78,27 +78,14 @@ export function castUrl(id) {
   return url.href;
 }
 
-/** `?token=` on the first desktop navigation makes the gateway set its cookie (scoped to
- * /desktop/), which the KasmVNC page's own sub-resources and sockets then carry. */
+/** Adds the token as `?token=`. The gateway answers with a redirect to the clean URL and sets a
+ * path-scoped cookie: /desktop/ for the KasmVNC iframe, /v1/sessions/{id}/devtools/ for the
+ * DevTools frontend, so their own sub-resources and sockets authenticate. */
 export function withToken(href) {
   const token = getToken();
   if (!token) return href;
   const url = new URL(href, BASE);
   url.searchParams.set("token", token);
-  return url.href;
-}
-
-/** A DevTools frontend URL with the token on the page load and on the frontend's own CDP
- * socket, whose address travels in the `ws`/`wss` query parameter. */
-export function devtoolsHref(frontendUrl) {
-  const url = new URL(withToken(frontendUrl), BASE);
-  const token = getToken();
-  for (const key of ["ws", "wss"]) {
-    const socket = url.searchParams.get(key);
-    if (token && socket) {
-      url.searchParams.set(key, `${socket}${socket.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`);
-    }
-  }
   return url.href;
 }
 

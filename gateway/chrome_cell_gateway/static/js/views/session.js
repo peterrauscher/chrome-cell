@@ -1,6 +1,6 @@
 // One session: live view, control, desktop, details, connect snippets, release.
 
-import { api, devtoolsHref, overviewHref, sessionHref, withToken } from "../api.js";
+import { api, overviewHref, sessionHref, withToken } from "../api.js";
 import { copyButton, h } from "../dom.js";
 import { Poller } from "../poller.js";
 import { clockTime, startTicker } from "../time.js";
@@ -140,7 +140,7 @@ export function mountSession(root, sessionId, { navigate }) {
       const page = targets.find((target) => target.type === "page" && target.devtoolsFrontendUrl);
       if (!page) throw new Error("The browser has no open page.");
       tab.opener = null;
-      tab.location.href = devtoolsHref(page.devtoolsFrontendUrl);
+      tab.location.href = withToken(page.devtoolsFrontendUrl);
     } catch (error) {
       tab?.close();
       devtoolsError.textContent = `DevTools: ${error.message}`;
@@ -183,7 +183,12 @@ export function mountSession(root, sessionId, { navigate }) {
           ? h("span", { class: "num", "data-until": session.expiresAt, title: `at ${clockTime(session.expiresAt)}` })
           : "never (ttl 0)",
       ),
-      ...row("TTL", session.ttlSeconds ? `${session.ttlSeconds}s, renewed while a client is connected` : "none"),
+      ...row(
+        "TTL",
+        session.ttlSeconds
+          ? `${session.ttlSeconds}s, renewed while an agent is attached or a human holds control here`
+          : "none",
+      ),
       ...row("Session ID", h("span", { class: "mono wrap" }, session.id)),
     );
     const entries = Object.entries(session.metadata ?? {});
