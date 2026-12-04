@@ -211,12 +211,19 @@ Plan for this:
 
 ## Gateway restarts
 
-A gateway replica that stops (a rolling update, a scale-down, a node drain) refuses new WebSocket upgrades with HTTP 503 `shutting_down` and `Retry-After: 1`. A socket that was already open, or was being upgraded at that moment, is closed with code 1001. No socket is left open without a close frame.
+A gateway replica that gets SIGTERM (a rolling update, a scale-down, a node drain) shuts down in two steps:
 
-Clients should treat both as "try again":
+1. In Kubernetes mode it first keeps serving normally for 5 seconds, with only `/readyz` answering 503, so the Service stops sending it new connections.
+2. Then it answers every HTTP request except `/healthz` with 503 `shutting_down`, `Retry-After: 1` and `Connection: close`. That includes WebSocket upgrades and acquires that are still waiting for a cell. Open WebSockets, and one caught mid-upgrade, are closed with code 1001. The process exits within 24 seconds of the signal.
 
+With Compose (static mode) there is no 5-second phase: the gateway goes straight to step 2. No request and no socket is left hanging in either mode.
+
+Treat 503 `shutting_down`, close code 1001 and a refused connection as "try again on a new connection":
+
+- A REST call answered with 503 `shutting_down` (including `POST /v1/sessions`) did nothing on the stopping replica. Retry it after `Retry-After` seconds. Behind a Service or load balancer, the retry reaches another replica.
 - With `/v1/connect`, the session ended with the socket. Connect again: a new cell is leased, and the old browser's state is gone.
-- With an explicit session, the lease survives. Reconnect to the same `cdpUrl` after about a second. Behind a Service or load balancer, the retry reaches another replica.
+- With an explicit session, the lease survives. Reconnect to the same `cdpUrl` after about a second.
+- Do not treat other failures the same way. `no_capacity` is a real answer. A read timeout means the request may have taken effect, so retrying it blindly can, for example, lease a second cell.
 
 With Compose there is only one gateway, so a restart means waiting for it to come back.
 
@@ -255,6 +262,6 @@ Errors are JSON: `{"error": {"code": "...", "message": "..."}}`. For a WebSocket
 | 503 `no_capacity` | No idle cell matched within `wait`. Retry after `Retry-After` seconds. |
 | 503 `not_ready` | The gateway has started but has not loaded its cell list yet. |
 | 503 `store_unavailable` | The Kubernetes API failed, or a release is still in progress (it continues in the background). |
-| 503 `shutting_down` | This gateway replica is stopping. Retry after `Retry-After` seconds: another replica serves you. |
+| 503 `shutting_down` | This gateway replica is stopping and did nothing with the request. Retry after `Retry-After` seconds: another replica serves you. See [Gateway restarts](#gateway-restarts). |
 
 The full list is in the [API reference](reference/api.md#errors).

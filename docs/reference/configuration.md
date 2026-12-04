@@ -33,7 +33,8 @@ Fixed values, not configurable:
 | Static mode probe of each cell's `/json/version` | every 5 s, 2 s timeout |
 | Time a `DELETE /v1/sessions/{id}` waits before answering 503 | 10 s |
 | Request body limit | 1 MiB |
-| Graceful shutdown | 20 s |
+| Lame-duck period after SIGTERM (Kubernetes mode only), `/readyz` answers 503 | 5 s |
+| Shutdown, signal to exit, worst case | 24 s (lame duck 5, socket closes 2, handlers 6 plus 6 to unwind, releases 5) |
 | Time a closing WebSocket gets before its connection is cut | about 2 s |
 | HTTP proxy to a cell (desktop, DevTools files) with no data | 60 s, then cut |
 | Ticket cookie lifetime | 12 h |

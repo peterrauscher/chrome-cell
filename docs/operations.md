@@ -123,6 +123,7 @@ The gateway writes one JSON object per line to stdout, with `ts`, `level`, `logg
 | Message | Meaning |
 | --- | --- |
 | `gateway started` | Startup, with `mode` (`static` or `kubernetes`) and `auth`. |
+| `shutting down` | SIGTERM or SIGINT arrived. Fields: `signal`, `lameDuckSeconds` (5 in Kubernetes mode, 0 in static mode). `stopped` follows when the process is done. |
 | `session acquired` | A lease was written. Fields: `session`, `cell`, `pool`, `holder`, `ttlSeconds`. |
 | `session released` | A lease ended. `reason` is `api`, `expired` or `disconnect`. |
 | `socket attached`, `socket detached` | A CDP, live view or desktop WebSocket opened or closed. `closeCode` on detach. |
@@ -144,8 +145,8 @@ kubectl -n chrome-cell logs deployment/chrome-cell-gateway
 
 | Component | Endpoint | Meaning |
 | --- | --- | --- |
-| Gateway | `GET /healthz` | Always 200 `{"ok": true}` while the process serves. Used for liveness. |
-| Gateway | `GET /readyz` | 200 once the cell list has loaded, else 503. In static mode that is after the first probe of every cell, whether or not they are up. |
+| Gateway | `GET /healthz` | Always 200 `{"ok": true}` while the process runs, shutdown included. Used for liveness. |
+| Gateway | `GET /readyz` | 200 once the cell list has loaded, else 503. In static mode that is after the first probe of every cell, whether or not they are up. 503 again from the moment the gateway gets SIGTERM. |
 | Operator | `GET :8081/healthz`, `GET :8081/readyz` | controller-runtime health and readiness. |
 | Cell | `GET :9223/json/version` | 200 when Chrome answers. Readiness, startup and liveness probes all use it. |
 
@@ -158,6 +159,13 @@ Cell probes in Kubernetes:
 | Liveness | 10 s | 5 s | 6 | A hung browser gets its container restarted after about a minute. |
 
 With Compose, the gateway itself probes every cell's `/json/version` every 5 seconds.
+
+Gateway probes in Kubernetes:
+
+| Probe | Period | Timeout | Failures | Effect |
+| --- | --- | --- | --- | --- |
+| Readiness (`/readyz`) | 2 s | 1 s | 1 | A replica that got SIGTERM leaves the Service within its 5-second lame-duck period. |
+| Liveness (`/healthz`) | 10 s | 3 s | 3 | A hung gateway is restarted. `/healthz` stays 200 during shutdown, so liveness never cuts it short. |
 
 ## Troubleshooting
 
@@ -240,6 +248,10 @@ The pool's `Ready` condition shows reason `CellNameTaken`: a pod that is not one
 ### The gateway exits at startup
 
 It prints `chrome-cell-gateway: invalid configuration: <reason>` and exits with code 2. Common causes: `GATEWAY_TOKEN` set but empty (unset it to run without auth), `DEFAULT_TTL_SECONDS` above 315360000, an empty or duplicate entry in `CELLS`, `CONNECT_WAIT_SECONDS` above `MAX_WAIT_SECONDS`, a `PUBLIC_URL` with a query string, a set-based `CELL_SELECTOR`, or Kubernetes mode outside a pod (no `CELLS` and no `KUBERNETES_SERVICE_HOST`).
+
+### Requests answer 503 `shutting_down`
+
+The replica that answered is stopping, for example during a rolling update. It did nothing with the request. Retry after a second: the Service sends the retry to another replica ([connecting.md](connecting.md#gateway-restarts)). If you see it outside rollouts, check what is sending the gateway SIGTERM (`kubectl -n chrome-cell get events`). If clients keep reaching a stopping replica, check that the gateway's readiness probe still runs every 2 seconds with a failure threshold of 1, as shipped.
 
 ### Requests answer 503 `not_ready` or `store_unavailable`
 

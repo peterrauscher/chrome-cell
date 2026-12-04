@@ -187,7 +187,9 @@ Profile claims survive all of these.
 
 Leases live on the cell pods, so any gateway replica can serve any session, and the gateway Deployment can be scaled or rolled freely. What a gateway restart does to connections:
 
-- The stopping replica refuses new WebSocket upgrades with HTTP 503 `shutting_down` (`Retry-After: 1`), and closes every open WebSocket, including one caught mid-upgrade, with code 1001. Clients retry and reach another replica ([connecting.md](connecting.md#gateway-restarts)).
+- On SIGTERM the replica first spends 5 seconds as a lame duck: it serves everything normally, but `/readyz` answers 503. Its readiness probe runs every 2 seconds and fails on the first 503, so the Service stops sending it new connections within that window.
+- Then it answers every request except `/healthz` with 503 `shutting_down` (`Retry-After: 1`, `Connection: close`), fails acquires still waiting for a cell the same way, and closes every open WebSocket, including one caught mid-upgrade, with code 1001. Clients retry and reach another replica ([connecting.md](connecting.md#gateway-restarts)).
+- The process exits within 24 seconds of the signal, inside the Deployment's 30-second `terminationGracePeriodSeconds`. `/healthz` stays 200 until the end, so the liveness probe never cuts the shutdown short.
 - Sessions from `/v1/connect` on that replica are released, because their lifetime is the socket.
 - Sessions from `POST /v1/sessions` stay leased. Clients reconnect to `cdpUrl` and reach another replica.
 

@@ -83,7 +83,7 @@ Always `200 {"ok": true}`. No auth.
 
 ### `GET /readyz`
 
-`200 {"ok": true}` once the cell store has completed its first sync, else `503 {"ok": false}`. No auth.
+`200 {"ok": true}` once the cell store has completed its first sync, else `503 {"ok": false}`. Also `503 {"ok": false}` from the moment the gateway gets SIGTERM, so load balancers stop sending it traffic during its lame-duck period (see [Shutdown](#shutdown)). No auth.
 
 ### `GET /metrics`
 
@@ -147,6 +147,7 @@ The gateway picks the lowest idle cell (by pool name, then natural order of name
 | 503 `no_capacity` | No matching idle cell within `wait`, including for a pool that has no cells. If the request named neither pool nor cell and idle persistent cells exist, the message adds that persistent pools must be requested by name. `Retry-After: 2`. |
 | 503 `not_ready` | The gateway has not synced its cell list yet. `Retry-After: 1`. |
 | 503 `store_unavailable` | The Kubernetes API failed, or the lease write could not be confirmed. `Retry-After: 1`. |
+| 503 `shutting_down` | The replica is stopping, also for a request that was already waiting for a cell. No lease was written. `Retry-After: 1`. |
 
 ### `GET /v1/sessions`
 
@@ -354,6 +355,16 @@ Every error body is:
 | 503 | `no_capacity` | No matching idle cell within `wait` | `Retry-After: 2` |
 | 503 | `not_ready` | The cell store has not synced yet | `Retry-After: 1` |
 | 503 | `store_unavailable` | Kubernetes API failure, a write that kept conflicting, or a release still in progress | `Retry-After: 1` |
-| 503 | `shutting_down` | This replica is stopping and refuses new WebSockets. Retry: another replica serves you. | `Retry-After: 1`, `Connection: close` |
+| 503 | `shutting_down` | This replica is stopping. Every request except `/healthz` gets this once shutdown began, waiting acquires included, and nothing was done. Retry on a new connection: another replica serves you. | `Retry-After: 1`, `Connection: close` |
 
 Other HTTP errors raised by the server framework use the code `http_error`.
+
+## Shutdown
+
+On SIGTERM or SIGINT:
+
+1. `/readyz` turns 503 at once. In Kubernetes mode the gateway otherwise keeps serving for 5 seconds (the lame duck). Static mode skips this step. A second signal cuts the lame duck short.
+2. Every request except `/healthz` is answered with 503 `shutting_down`, `Retry-After: 1` and `Connection: close`. Acquires still waiting for a cell end with the same error. Open WebSockets are closed with 1001, and a WebSocket caught mid-upgrade is closed with 1001 right after the upgrade.
+3. The server stops listening. Handlers still running get 6 seconds, then are cancelled. Releases in progress get 5 more seconds.
+
+The process exits within 24 seconds of the first signal. `/healthz` answers 200 until then.
