@@ -1,0 +1,61 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# Runs as root before any of the base's init steps (init-migrations, the first one, depends on
+# this service), on every start, including a restart of the same container. The base's root init
+# reads /defaults and writes fixed paths under /config, and both are writable by the browser user
+# abc: the base hands /defaults to abc for PulseAudio's runtime files, and /config is abc's home.
+# No abc process runs yet, so nothing races the steps below. If one fails, the base init does
+# not run and the cell stays down.
+set -euo pipefail
+
+log() {
+  echo "[init-chrome-cell-harden] $*"
+}
+
+# Rebuild /defaults from the image's root-owned copy, so the nginx template, startwm.sh, menu.xml
+# and autostart that root reads below are the image's, not whatever abc left there last run.
+rm -rf /defaults
+cp -a /usr/local/share/chrome-cell/defaults /defaults
+
+# The /config paths the base's root init creates, copies over, appends to or chowns
+# (init-kasmvnc-config, init-nginx), parents before children. A symlink at any of them would
+# redirect those writes to a file of abc's choosing; once a parent link is gone its children no
+# longer resolve. Everything else under /config is abc's data and is left alone.
+root_written=(
+  /config/.config
+  /config/.config/openbox
+  /config/.config/openbox/autostart
+  /config/.config/openbox/menu.xml
+  /config/.XDG
+  /config/.bashrc
+  /config/.local
+  /config/.local/bin
+  /config/.local/bin/jq
+  /config/.local/bin/ncat
+  /config/.local/bin/proot
+  /config/.local/bin/proot-apps
+  /config/.local/bin/pversion
+  /config/ssl
+  /config/ssl/cert.pem
+  /config/ssl/cert.key
+)
+for path in "${root_written[@]}"; do
+  if [[ -L "${path}" ]]; then
+    if ! rm -f -- "${path}"; then
+      log "cannot remove symlink ${path}, which root would follow; refusing to start"
+      exit 1
+    fi
+    log "removed symlink ${path}"
+  fi
+done
+
+# nginx's master process runs as root and reads its TLS key and certificate. The image's nginx
+# template points at this root-only directory instead of /config/ssl (the base still writes an
+# unused pair there). Generated once per container.
+tls=/etc/chrome-cell/tls
+if [[ ! -s "${tls}/cert.pem" || ! -s "${tls}/cert.key" ]]; then
+  install -d -m 0700 "${tls}"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=chrome-cell \
+    -keyout "${tls}/cert.key" -out "${tls}/cert.pem" 2>/dev/null
+  log "generated the TLS certificate for port 3001"
+fi

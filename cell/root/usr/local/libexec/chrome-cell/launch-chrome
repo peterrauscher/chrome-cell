@@ -4,18 +4,46 @@
 # drops empty variables, and an empty value must not crash-loop the cell.
 set -euo pipefail
 
-profile="${CHROME_PROFILE_DIR:-/config/chrome}"
-
 log() {
   echo "[svc-chrome] $*" >&2
 }
 
-# A broken profile volume does not heal within a second; retry it slowly instead. exec, so the
-# stop signal reaches sleep directly instead of waiting for bash's foreground child.
-storage_failure() {
-  log "profile ${profile} is unusable: $1; retrying in 30 s"
+# Configuration and storage problems do not heal within a second; retry them slowly instead.
+# exec, so the stop signal reaches sleep directly instead of waiting for bash's foreground child.
+retry_later() {
+  log "$*; retrying in 30 s"
   exec sleep 30
 }
+
+# The ASCII whitespace Chromium trims from every argument (base::TrimWhitespaceASCII).
+ascii_space=$' \t\n\v\f\r'
+trim() {
+  local s=$1
+  s="${s#"${s%%[!"${ascii_space}"]*}"}"
+  printf '%s' "${s%"${s##*[!"${ascii_space}"]}"}"
+}
+
+# The ephemeral reset deletes the profile, so it must be a dedicated directory strictly below
+# /config: absolute, no "." or "..", no trailing slash, no glob or whitespace characters, and not
+# /config itself, the base's dot directories, ssl or Downloads. Every component starting with a
+# letter or digit covers all but the last two.
+profile="${CHROME_PROFILE_DIR:-/config/chrome}"
+component='[A-Za-z0-9][A-Za-z0-9._-]*'
+if [[ ! "${profile}" =~ ^/config(/${component})+$ || "${profile}" =~ ^/config/(ssl|Downloads)(/|$) ]]; then
+  retry_later "CHROME_PROFILE_DIR=${profile} must be a dedicated directory below /config whose" \
+    "path components start with a letter or digit and contain only letters, digits, '.', '_'" \
+    "and '-' (not ssl or Downloads)"
+fi
+storage_failure() {
+  retry_later "profile ${profile} is unusable: $1"
+}
+
+# Chrome reads any argument that starts with "-" after trimming as a switch, URL position or not.
+launch_url="$(trim "${LAUNCH_URL:-}")"
+launch_url="${launch_url:-about:blank}"
+if [[ "${launch_url}" == -* ]]; then
+  retry_later "LAUNCH_URL=${launch_url} starts with '-', so Chrome would read it as a switch"
+fi
 
 # s6-rc orders process starts but does not wait for readiness. Start the browser only once
 # openbox manages the display, so its window is decorated and maximized the same way every time.
@@ -44,10 +72,10 @@ fi
 # a fresh name, so nothing left in the profile can make the test fail forever.
 probe="$(mktemp -p "${profile}" .write-test.XXXXXX 2>/dev/null)" || storage_failure "cannot write to it"
 if ! { printf x >"${probe}"; } 2>/dev/null; then
-  rm -f -- "${probe}"
+  rm -f -- "${probe}" 2>/dev/null || true
   storage_failure "cannot write to it"
 fi
-rm -f -- "${probe}"
+rm -f -- "${probe}" || storage_failure "cannot delete its write test file ${probe}"
 # A browser that died without shutting down (crash, SIGKILL, container restart) leaves locks
 # naming a pid and hostname that no longer exist, and Chrome then refuses the profile. s6 runs
 # exactly one browser per container, so any lock found here is stale.
@@ -60,9 +88,12 @@ else
   # which would shrink the viewport agents see.
   sandbox_args=(--no-sandbox --test-type)
 fi
-# Operator-supplied flags, split on any whitespace including newlines, without glob expansion
-# or shell evaluation. read returns 1 at the end of input, which is the expected case here.
-read -r -d '' -a requested_args <<<"${CHROME_FLAGS:-}" || true
+# Operator-supplied flags, split on ASCII whitespace without glob expansion or shell evaluation.
+# Chromium trims the same six characters from every argument, so "--no-sandbox\r" is
+# --no-sandbox to it; read splits only on space, tab and newline, so the other three become
+# spaces first. read returns 1 at the end of input, which is the expected case here.
+flags="${CHROME_FLAGS:-}"
+read -r -d '' -a requested_args <<<"${flags//[$'\v\f\r']/ }" || true
 # The cell owns these switches: CHROME_FLAGS must not move DevTools, open it to web origins, move
 # the profile out of reach of the ephemeral wipe, or turn off a sandbox the pod's security
 # settings were chosen for. Chrome honours the last copy of a repeated switch, but Debian's
@@ -98,4 +129,4 @@ exec /usr/local/bin/chrome-bin \
   --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port="${CDP_PORT:-9222}" \
   "${sandbox_args[@]}" \
-  "${LAUNCH_URL:-about:blank}"
+  "${launch_url}"

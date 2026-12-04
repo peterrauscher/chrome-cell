@@ -22,9 +22,16 @@ ARG TARGETARCH
 #   so code running as the browser user cannot become root. No base init or service uses sudo.
 # - xterm, the only terminal, is purged: the base's openbox menu (persisted in /config by older
 #   images) launched it, giving anyone who drives the desktop a shell.
+# - cron is purged and its two s6 services leave the boot graph: the cell schedules nothing, and
+#   the base's init-crontab-config imported crontabs from /config and /defaults (both writable
+#   by abc) into root's crontab.
 # - KasmVNC's websocket backend (6901) listens on loopback only; nginx on 3000/3001 is the one
-#   way in. The sed must hit exactly one line, so a changed base fails the build instead of
-#   silently staying exposed.
+#   way in. This sed and the next must hit exactly the expected lines, so a changed base fails
+#   the build instead of silently staying exposed.
+# - nginx's TLS pair moves from /config/ssl (abc's) to a root-only directory that
+#   init-chrome-cell-harden fills.
+# - /defaults moves to a root-owned copy; init-chrome-cell-harden rebuilds /defaults from it on
+#   every start, before the base's root init reads it, because the base hands /defaults to abc.
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list \
@@ -62,12 +69,19 @@ RUN set -eux; \
       fonts-noto-color-emoji \
       fonts-noto-core \
       socat; \
-    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo xterm; \
+    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo xterm cron; \
     passwd -l abc; \
     passwd -l kasm-user; \
-    kasmvnc_run=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
-    [ "$(grep -c -- '-interface 0.0.0.0' "${kasmvnc_run}")" = 1 ]; \
-    sed -i 's/-interface 0\.0\.0\.0/-interface 127.0.0.1/' "${kasmvnc_run}"; \
+    s6=/etc/s6-overlay/s6-rc.d; \
+    rm -r "${s6}/svc-cron" "${s6}/init-crontab-config" \
+      "${s6}/user/contents.d/svc-cron" "${s6}/user/contents.d/init-crontab-config" \
+      "${s6}/init-config-end/dependencies.d/init-crontab-config"; \
+    [ "$(grep -c -- '-interface 0.0.0.0' "${s6}/svc-kasmvnc/run")" = 1 ]; \
+    sed -i 's/-interface 0\.0\.0\.0/-interface 127.0.0.1/' "${s6}/svc-kasmvnc/run"; \
+    [ "$(grep -c '/config/ssl/cert\.' /defaults/default.conf)" = 2 ]; \
+    sed -i 's|/config/ssl/cert\.|/etc/chrome-cell/tls/cert.|' /defaults/default.conf; \
+    mkdir -p /usr/local/share/chrome-cell; \
+    mv /defaults /usr/local/share/chrome-cell/defaults; \
     ln -s "${browser_bin}" /usr/local/bin/chrome-bin; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt /var/log/dpkg.log
