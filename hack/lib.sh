@@ -70,6 +70,9 @@ k3d_down() {
 # k3d_import NAME: loads the local cell, gateway and operator images into the cluster.
 k3d_import() {
   local name="$1"
+  # The k3d manifests (hack/k3d, test/e2e/k8s) reference :dev. Importing another tag would leave
+  # the cluster pulling or running different images than the ones just built.
+  [[ "$TAG" == dev ]] || die "the k3d manifests run :dev images; build without TAG=$TAG"
   log "importing ${TAG} images into $name"
   k3d image import --cluster "$name" \
     "$(image_ref cell)" "$(image_ref gateway)" "$(image_ref operator)"
