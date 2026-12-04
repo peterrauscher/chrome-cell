@@ -1,0 +1,17 @@
+# Five cells that keep their profiles, named chrome-cell-0 … chrome-cell-4.
+# Open a desktop at http://<node-ip>:30080/desktop/chrome-cell-0/.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: chrome-cell
+spec:
+  replicas: 5
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:latest
+    env:
+    - name: TZ
+      value: America/Los_Angeles
+    - name: TITLE
+      value: chrome-cell
+    profile:
+      size: 5Gi

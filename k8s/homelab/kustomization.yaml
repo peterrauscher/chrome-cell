@@ -1,0 +1,18 @@
+# A single-namespace homelab install: the platform from operator/config/default,
+# five persistent cells, and the gateway on every node at port 30080.
+#
+#   kubectl apply -k k8s/homelab
+#
+# On a fresh cluster the first apply installs everything except the
+# BrowserPool: kubectl resolves its kind before the CRD it just created is
+# served ("no matches for kind BrowserPool"). Apply a second time.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: chrome-cell
+
+resources:
+- ../../operator/config/default
+- browserpool.yaml
+- gateway-nodeport.yaml
+- gateway-token.yaml

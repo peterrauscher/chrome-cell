@@ -2,9 +2,12 @@ apiVersion: v1
 kind: Namespace
 metadata:
   labels:
-    control-plane: controller-manager
     app.kubernetes.io/name: chrome-cell-operator
     app.kubernetes.io/managed-by: kustomize
+    # Cells add back a few capabilities (see internal/controller/cell_security.go),
+    # which "restricted" rejects. A pool with spec.cell.chromeSandbox: true
+    # needs seccomp Unconfined and therefore "privileged" here.
+    pod-security.kubernetes.io/enforce: baseline
   name: system
 ---
 apiVersion: apps/v1
@@ -30,30 +33,8 @@ spec:
         control-plane: controller-manager
         app.kubernetes.io/name: chrome-cell-operator
     spec:
-      # TODO(user): Uncomment the following code to configure the nodeAffinity expression
-      # according to the platforms which are supported by your solution.
-      # It is considered best practice to support multiple architectures. You can
-      # build your manager image using the makefile target docker-buildx.
-      # affinity:
-      #   nodeAffinity:
-      #     requiredDuringSchedulingIgnoredDuringExecution:
-      #       nodeSelectorTerms:
-      #         - matchExpressions:
-      #           - key: kubernetes.io/arch
-      #             operator: In
-      #             values:
-      #               - amd64
-      #               - arm64
-      #               - ppc64le
-      #               - s390x
-      #           - key: kubernetes.io/os
-      #             operator: In
-      #             values:
-      #               - linux
       securityContext:
-        # Projects are configured by default to adhere to the "restricted" Pod Security Standards.
-        # This ensures that deployments meet the highest security requirements for Kubernetes.
-        # For more details, see: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
+        # Meets the "restricted" Pod Security Standard.
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
@@ -92,16 +73,12 @@ spec:
             port: 8081
           initialDelaySeconds: 5
           periodSeconds: 10
-        # TODO(user): Configure the resources accordingly based on the project requirements.
-        # More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
         resources:
           limits:
             cpu: 500m
-            memory: 128Mi
+            memory: 256Mi
           requests:
             cpu: 10m
             memory: 64Mi
-        volumeMounts: []
-      volumes: []
       serviceAccountName: controller-manager
       terminationGracePeriodSeconds: 10

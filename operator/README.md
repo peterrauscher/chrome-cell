@@ -1,121 +1,72 @@
 # chrome-cell-operator
-// TODO(user): Add simple overview of use/purpose
 
-## Description
-// TODO(user): An in-depth paragraph about your project and overview of use
+Kubernetes operator for chrome-cell. A `BrowserPool` (group `chrome-cell.peterrauscher.dev`,
+version `v1alpha1`, short name `bpool`) runs a pool of browser cells as a StatefulSet behind a
+headless Service. The operator sizes the pool (fixed, or from the number of leased cells), shrinks
+it only past cells no session holds, and rolls out template changes one idle cell at a time.
 
-## Getting Started
+The gateway leases cells by annotating their pods; the operator only reads those leases. The
+annotation and label keys both sides use live in `api/v1alpha1/cell_contract.go`.
 
-### Prerequisites
-- go version v1.24.6+
-- docker version 17.03+.
-- kubectl version v1.11.3+.
-- Access to a Kubernetes v1.11.3+ cluster.
+`config/` holds everything installable: `kubectl apply -k config/default` installs the CRD, the
+operator, the gateway and the cell NetworkPolicy into namespace `chrome-cell`. Create a pool from
+`config/samples/` afterwards.
 
-### To Deploy on the cluster
-**Build and push your image to the location specified by `IMG`:**
+## Make targets
 
-```sh
-make docker-build docker-push IMG=<some-registry>/chrome-cell-operator:tag
-```
+| target | does |
+| --- | --- |
+| `make manifests generate` | regenerate the CRD, RBAC Role and deepcopy code from the markers in `api/` and `internal/controller/` |
+| `make test` | regenerate, `go fmt`, `go vet`, then unit and envtest tests (downloads envtest binaries into `bin/`) |
+| `make lint` / `make lint-fix` | golangci-lint, built with the `logcheck` plugin from `.custom-gcl.yml` |
+| `make build` / `make run` | build `bin/manager` / run against the current kubeconfig (set `WATCH_NAMESPACE`) |
+| `make docker-build IMG=…` | build the image (default `ghcr.io/peterrauscher/chrome-cell-operator:dev`) |
+| `make install` / `make uninstall` | apply / delete the CRD only |
+| `make deploy IMG=…` / `make undeploy` | apply / delete `config/default` with that operator image |
+| `make build-installer IMG=…` | render `config/default` into `dist/install.yaml` |
 
-**NOTE:** This image ought to be published in the personal registry you specified.
-And it is required to have access to pull the image from the working environment.
-Make sure you have the proper permission to the registry if the above commands don’t work.
+`make deploy` and `make build-installer` rewrite the image in `config/manager/kustomization.yaml`.
 
-**Install the CRDs into the cluster:**
+## How a reconcile works
 
-```sh
-make install
-```
+`internal/controller/` splits deciding from doing:
 
-**Deploy the Manager to the cluster with the image specified by `IMG`:**
+- `cells.go` reads pods through the cell contract: ordinal, leased, draining, ready, idle, removable.
+- `plan.go` (`planPool`) is a pure function of the pool, its StatefulSet and its pods. It returns
+  the target size, the StatefulSet size to apply now, the cells to drain or undrain, the next
+  rollout step and the pending scale-down.
+- `children.go` renders the headless Service and the StatefulSet as server-side apply
+  configurations. `cell_security.go` holds the cell's security posture (Pod Security "baseline":
+  seccomp RuntimeDefault, no privilege escalation, a minimal capability set) and what
+  `spec.cell.chromeSandbox: true` changes (Chrome's sandbox on, seccomp Unconfined).
+- `status.go` derives status and conditions from the same observations and plan.
+- `browserpool_controller.go` is the thin shell: read, plan, apply the children (field owner
+  `chrome-cell-operator`), perform the plan's pod writes, patch status, emit events.
 
-```sh
-make deploy IMG=<some-registry>/chrome-cell-operator:tag
-```
+Sizing rules:
 
-> **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
-privileges or be logged in as admin.
+- Target: `spec.replicas`, or `clamp(leased + minIdle, minReplicas, maxReplicas)` with
+  `spec.autoscaling`.
+- Growth is immediate. Shrinking removes trailing ordinals only. A trailing cell is first
+  annotated `draining` with a resourceVersion-guarded patch (only while it has no lease); a later
+  reconcile lowers the StatefulSet past drained cells after re-reading them from the API server.
+  A leased trailing cell stops the shrink and sets `ScaleDownBlocked`.
+- Autoscaled pools wait `scaleDownDelaySeconds` before shrinking, then shrink to the highest target
+  seen during the wait. The wait is recorded in `status.scaleDown`, so it survives restarts.
+- Cells that are draining but needed again are undrained.
 
-**Create instances of your solution**
-You can apply the samples (examples) from the config/sample:
+Rollouts: the StatefulSet uses `OnDelete`. A cell whose `controller-revision-hash` differs from the
+StatefulSet's `status.updateRevision` is outdated. The operator drains one idle (or unready)
+outdated cell, deletes it in the next reconcile with uid and resourceVersion preconditions, and
+starts the next only when every kept cell exists and every updated cell is ready. Leased cells are
+never touched.
 
-```sh
-kubectl apply -k config/samples/
-```
+Cell pod changes that matter to the plan (lease presence, draining, readiness, deletion, revision)
+trigger a reconcile of their pool; lease renewals do not.
 
->**NOTE**: Ensure that the samples has default values to test it out.
+## Tests
 
-### To Uninstall
-**Delete the instances (CRs) from the cluster:**
-
-```sh
-kubectl delete -k config/samples/
-```
-
-**Delete the APIs(CRDs) from the cluster:**
-
-```sh
-make uninstall
-```
-
-**UnDeploy the controller from the cluster:**
-
-```sh
-make undeploy
-```
-
-## Project Distribution
-
-Following the options to release and provide this solution to the users.
-
-### By providing a bundle with all YAML files
-
-1. Build the installer for the image built and published in the registry:
-
-```sh
-make build-installer IMG=<some-registry>/chrome-cell-operator:tag
-```
-
-**NOTE:** The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without its
-dependencies.
-
-2. Using the installer
-
-Users can just run 'kubectl apply -f <URL for YAML BUNDLE>' to install
-the project, i.e.:
-
-```sh
-kubectl apply -f https://raw.githubusercontent.com/<org>/chrome-cell-operator/<tag or branch>/dist/install.yaml
-```
-
-### By providing a Helm Chart
-
-1. Build the chart using the optional helm plugin
-
-```sh
-kubebuilder edit --plugins=helm/v2-alpha
-```
-
-2. See that a chart was generated under 'dist/chart', and users
-can obtain this solution from there.
-
-**NOTE:** If you change the project, you need to update the Helm Chart
-using the same command above to sync the latest changes. Furthermore,
-if you create webhooks, you need to use the above command with
-the '--force' flag and manually ensure that any custom configuration
-previously added to 'dist/chart/values.yaml' or 'dist/chart/manager/manager.yaml'
-is manually re-applied afterwards.
-
-## Contributing
-// TODO(user): Add detailed information on how you would like others to contribute to this project
-
-**NOTE:** Run `make help` for more information on all potential `make` targets
-
-More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)
-
-## License
-
+`plan_test.go` table-tests the planning rules. The Ginkgo suite runs on envtest (a real API server,
+no controllers or kubelet) and covers CRD defaults and validation, server-side apply idempotence,
+the drain race against a concurrent lease, and the drain-then-shrink flow with status. End-to-end
+tests live in the repository's `test/e2e`.

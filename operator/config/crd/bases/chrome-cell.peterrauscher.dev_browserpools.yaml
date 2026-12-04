@@ -17,11 +17,17 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .status.desiredReplicas
+      name: Desired
+      type: integer
     - jsonPath: .status.readyReplicas
       name: Ready
       type: integer
-    - jsonPath: .spec.replicas
-      name: Desired
+    - jsonPath: .status.leasedReplicas
+      name: Leased
+      type: integer
+    - jsonPath: .status.idleReplicas
+      name: Idle
       type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -29,7 +35,8 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: BrowserPool is the Schema for the browserpools API.
+        description: BrowserPool is a pool of browser cells that sessions lease through
+          the gateway.
         properties:
           apiVersion:
             description: |-
@@ -51,22 +58,428 @@ spec:
           spec:
             description: spec defines the desired state of BrowserPool
             properties:
-              cell:
-                description: Cell contains the configuration shared by every cell
-                  in the pool.
+              autoscaling:
+                description: |-
+                  Autoscaling sizes the pool from its leases instead of Replicas:
+                  target = clamp(leased + minIdle, minReplicas, maxReplicas).
                 properties:
+                  maxReplicas:
+                    description: MaxReplicas is the largest pool size.
+                    format: int32
+                    maximum: 1000
+                    minimum: 1
+                    type: integer
+                  minIdle:
+                    default: 1
+                    description: MinIdle is the number of warm idle cells kept beyond
+                      the leased ones.
+                    format: int32
+                    maximum: 1000
+                    minimum: 0
+                    type: integer
+                  minReplicas:
+                    default: 0
+                    description: MinReplicas is the smallest pool size.
+                    format: int32
+                    maximum: 1000
+                    minimum: 0
+                    type: integer
+                  scaleDownDelaySeconds:
+                    default: 60
+                    description: |-
+                      ScaleDownDelaySeconds is how long the target must stay below the current
+                      size before the pool shrinks. Growth is never delayed.
+                    format: int32
+                    maximum: 86400
+                    minimum: 0
+                    type: integer
+                required:
+                - maxReplicas
+                type: object
+                x-kubernetes-validations:
+                - message: minReplicas must not exceed maxReplicas
+                  rule: '!has(self.minReplicas) || self.minReplicas <= self.maxReplicas'
+              cell:
+                description: Cell configures every cell in the pool.
+                properties:
+                  chromeSandbox:
+                    default: false
+                    description: |-
+                      ChromeSandbox turns on Chrome's own sandbox (CHROME_SANDBOX=1). Chrome
+                      then creates user namespaces, so the cells run with seccomp Unconfined
+                      and the nodes must allow unprivileged user namespaces. Unconfined seccomp
+                      needs a namespace whose Pod Security level is "privileged"; the shipped
+                      chrome-cell namespace enforces "baseline" and rejects such cells until you
+                      relabel it. Off, the container is the sandbox and the cells meet baseline.
+                    type: boolean
+                  env:
+                    description: |-
+                      Env adds environment variables to the cell container (LAUNCH_URL, TZ, CHROME_FLAGS, ...).
+                      An entry replaces an operator default of the same name. POD_NAME and
+                      SUBFOLDER are reserved because the gateway depends on them; CHROME_SANDBOX
+                      is set through ChromeSandbox. A literal value must not be empty (the
+                      image's init drops empty variables and Chrome then fails to start), except
+                      for CHROME_FLAGS.
+                    items:
+                      description: EnvVar represents an environment variable present
+                        in a Container.
+                      properties:
+                        name:
+                          description: |-
+                            Name of the environment variable.
+                            May consist of any printable ASCII characters except '='.
+                          type: string
+                        value:
+                          description: |-
+                            Variable references $(VAR_NAME) are expanded
+                            using the previously defined environment variables in the container and
+                            any service environment variables. If a variable cannot be resolved,
+                            the reference in the input string will be unchanged. Double $$ are reduced
+                            to a single $, which allows for escaping the $(VAR_NAME) syntax: i.e.
+                            "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)".
+                            Escaped references will never be expanded, regardless of whether the variable
+                            exists or not.
+                            Defaults to "".
+                          type: string
+                        valueFrom:
+                          description: Source for the environment variable's value.
+                            Cannot be used if value is not empty.
+                          properties:
+                            configMapKeyRef:
+                              description: Selects a key of a ConfigMap.
+                              properties:
+                                key:
+                                  description: |-
+                                    The key to select from the ConfigMap's Data field.
+                                    Keys in the BinaryData field are not currently propagated to container env vars.
+                                  type: string
+                                name:
+                                  default: ""
+                                  description: |-
+                                    Name of the referent.
+                                    This field is effectively required, but due to backwards compatibility is
+                                    allowed to be empty. Instances of this type with an empty value here are
+                                    almost certainly wrong.
+                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                  type: string
+                                optional:
+                                  description: Specify whether the ConfigMap or its
+                                    key must be defined
+                                  type: boolean
+                              required:
+                              - key
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            fieldRef:
+                              description: |-
+                                Selects a field of the pod: supports metadata.name, metadata.namespace, `metadata.labels['<KEY>']`, `metadata.annotations['<KEY>']`,
+                                spec.nodeName, spec.serviceAccountName, status.hostIP, status.podIP, status.podIPs.
+                              properties:
+                                apiVersion:
+                                  description: Version of the schema the FieldPath
+                                    is written in terms of, defaults to "v1".
+                                  type: string
+                                fieldPath:
+                                  description: Path of the field to select in the
+                                    specified API version.
+                                  type: string
+                              required:
+                              - fieldPath
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            fileKeyRef:
+                              description: |-
+                                FileKeyRef selects a key of the env file.
+                                Requires the EnvFiles feature gate to be enabled.
+                              properties:
+                                key:
+                                  description: |-
+                                    The key within the env file. An invalid key will prevent the pod from starting.
+                                    The keys defined within a source may consist of any printable ASCII characters except '='.
+                                    During Alpha stage of the EnvFiles feature gate, the key size is limited to 128 characters.
+                                  type: string
+                                optional:
+                                  default: false
+                                  description: |-
+                                    Specify whether the file or its key must be defined. If the file or key
+                                    does not exist, then the env var is not published.
+                                    If optional is set to true and the specified key does not exist,
+                                    the environment variable will not be set in the Pod's containers.
+
+                                    If optional is set to false and the specified key does not exist,
+                                    an error will be returned during Pod creation.
+                                  type: boolean
+                                path:
+                                  description: |-
+                                    The path within the volume from which to select the file.
+                                    Must be relative and may not contain the '..' path or start with '..'.
+                                  type: string
+                                volumeName:
+                                  description: The name of the volume mount containing
+                                    the env file.
+                                  type: string
+                              required:
+                              - key
+                              - path
+                              - volumeName
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            resourceFieldRef:
+                              description: |-
+                                Selects a resource of the container: only resources limits and requests
+                                (limits.cpu, limits.memory, limits.ephemeral-storage, requests.cpu, requests.memory and requests.ephemeral-storage) are currently supported.
+                              properties:
+                                containerName:
+                                  description: 'Container name: required for volumes,
+                                    optional for env vars'
+                                  type: string
+                                divisor:
+                                  anyOf:
+                                  - type: integer
+                                  - type: string
+                                  description: Specifies the output format of the
+                                    exposed resources, defaults to "1"
+                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                  x-kubernetes-int-or-string: true
+                                resource:
+                                  description: 'Required: resource to select'
+                                  type: string
+                              required:
+                              - resource
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            secretKeyRef:
+                              description: Selects a key of a secret in the pod's
+                                namespace
+                              properties:
+                                key:
+                                  description: The key of the secret to select from.  Must
+                                    be a valid secret key.
+                                  type: string
+                                name:
+                                  default: ""
+                                  description: |-
+                                    Name of the referent.
+                                    This field is effectively required, but due to backwards compatibility is
+                                    allowed to be empty. Instances of this type with an empty value here are
+                                    almost certainly wrong.
+                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                  type: string
+                                optional:
+                                  description: Specify whether the Secret or its key
+                                    must be defined
+                                  type: boolean
+                              required:
+                              - key
+                              type: object
+                              x-kubernetes-map-type: atomic
+                          type: object
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                    x-kubernetes-validations:
+                    - message: POD_NAME, SUBFOLDER and CHROME_SANDBOX are set by the
+                        operator; use chromeSandbox for the sandbox
+                      rule: self.all(e, !(e.name in ['POD_NAME', 'SUBFOLDER', 'CHROME_SANDBOX']))
+                    - message: env entries need a non-empty value or a valueFrom;
+                        only CHROME_FLAGS may be empty
+                      rule: self.all(e, has(e.valueFrom) || e.name == 'CHROME_FLAGS'
+                        || (has(e.value) && e.value != ''))
                   image:
-                    description: Image is the container image for a cell.
+                    description: Image is the cell container image.
                     minLength: 1
                     type: string
+                  imagePullPolicy:
+                    default: IfNotPresent
+                    description: ImagePullPolicy for the cell container.
+                    enum:
+                    - Always
+                    - Never
+                    - IfNotPresent
+                    type: string
+                  imagePullSecrets:
+                    description: ImagePullSecrets for the cell pods.
+                    items:
+                      description: |-
+                        LocalObjectReference contains enough information to let you locate the
+                        referenced object inside the same namespace.
+                      properties:
+                        name:
+                          default: ""
+                          description: |-
+                            Name of the referent.
+                            This field is effectively required, but due to backwards compatibility is
+                            allowed to be empty. Instances of this type with an empty value here are
+                            almost certainly wrong.
+                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                          type: string
+                      type: object
+                      x-kubernetes-map-type: atomic
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    description: NodeSelector constrains the nodes the cells run on.
+                    type: object
+                  profile:
+                    description: |-
+                      Profile gives every cell a PersistentVolumeClaim at /config and makes the
+                      gateway keep the cell (and its profile) when a session ends. Unset, /config
+                      is an emptyDir and the gateway deletes the pod after each session, so every
+                      session starts from a clean profile. Immutable.
+                    properties:
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        default: 5Gi
+                        description: Size of each cell's PersistentVolumeClaim.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      storageClassName:
+                        description: StorageClassName for the claims. Unset uses the
+                          cluster default.
+                        type: string
+                    type: object
+                  resources:
+                    default:
+                      limits:
+                        cpu: "2"
+                        memory: 4Gi
+                      requests:
+                        cpu: 500m
+                        memory: 2Gi
+                    description: Resources for the cell container. Setting this replaces
+                      the whole default.
+                    properties:
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This field depends on the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                  runtimeClassName:
+                    description: RuntimeClassName runs the cells under another container
+                      runtime (gvisor, kata, ...).
+                    type: string
+                  shmSize:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 1Gi
+                    description: ShmSize is the size of the memory-backed /dev/shm.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  tolerations:
+                    description: Tolerations for the cell pods.
+                    items:
+                      description: |-
+                        The pod this Toleration is attached to tolerates any taint that matches
+                        the triple <key,value,effect> using the matching operator <operator>.
+                      properties:
+                        effect:
+                          description: |-
+                            Effect indicates the taint effect to match. Empty means match all taint effects.
+                            When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                          type: string
+                        key:
+                          description: |-
+                            Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                            If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                          type: string
+                        operator:
+                          description: |-
+                            Operator represents a key's relationship to the value.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                            Exists is equivalent to wildcard for value, so that a pod can
+                            tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                          type: string
+                        tolerationSeconds:
+                          description: |-
+                            TolerationSeconds represents the period of time the toleration (which must be
+                            of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                            it is not set, which means tolerate the taint forever (do not evict). Zero and
+                            negative values will be treated as 0 (evict immediately) by the system.
+                          format: int64
+                          type: integer
+                        value:
+                          description: |-
+                            Value is the taint value the toleration matches to.
+                            If the operator is Exists, the value should be empty, otherwise just a regular string.
+                          type: string
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
                 required:
                 - image
                 type: object
+                x-kubernetes-validations:
+                - message: 'profile is immutable: StatefulSet volumeClaimTemplates
+                    cannot change after creation'
+                  rule: has(self.profile) == has(oldSelf.profile) && (!has(self.profile)
+                    || self.profile == oldSelf.profile)
               replicas:
                 default: 1
-                description: Replicas is the number of browser cells to run.
+                description: Replicas is the fixed number of cells. It is ignored
+                  when Autoscaling is set.
                 format: int32
-                maximum: 50
+                maximum: 1000
                 minimum: 0
                 type: integer
             required:
@@ -135,24 +548,67 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              readyReplicas:
-                description: ReadyReplicas is the number of cells that are ready.
+              desiredReplicas:
+                description: DesiredReplicas is the pool size the operator is converging
+                  to.
                 format: int32
                 type: integer
-              selector:
+              idleReplicas:
+                description: IdleReplicas is the number of cells a session can lease
+                  right now.
+                format: int32
+                type: integer
+              leasedReplicas:
+                description: LeasedReplicas is the number of cells held by a session.
+                format: int32
+                type: integer
+              readyReplicas:
+                description: ReadyReplicas is the number of cells whose CDP endpoint
+                  answers.
+                format: int32
+                type: integer
+              replicas:
+                description: Replicas is the number of cell pods that exist and are
+                  not terminating.
+                format: int32
+                type: integer
+              scaleDown:
                 description: |-
-                  Selector is a label selector matching the cells in this pool.
-                  It is used by the scale subresource.
+                  ScaleDown is the pending scale-down. It lives in status so the delay
+                  survives operator restarts.
+                properties:
+                  replicas:
+                    description: |-
+                      Replicas is the highest target seen since then. Once the delay elapses the
+                      pool shrinks to it, so a brief dip in demand cannot shrink it further.
+                    format: int32
+                    type: integer
+                  since:
+                    description: Since is when the target first dropped below the
+                      current size.
+                    format: date-time
+                    type: string
+                required:
+                - replicas
+                - since
+                type: object
+              selector:
+                description: Selector is the label selector of the pool's cells, for
+                  the scale subresource.
                 type: string
             type: object
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'name must be a DNS-1035 label of at most 52 characters: it names
+            the StatefulSet, its pods and the headless Service'
+          rule: self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')
     served: true
     storage: true
     subresources:
       scale:
         labelSelectorPath: .status.selector
         specReplicasPath: .spec.replicas
-        statusReplicasPath: .status.readyReplicas
+        statusReplicasPath: .status.replicas
       status: {}

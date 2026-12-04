@@ -1,0 +1,19 @@
+# Ephemeral cells for agents: every session gets a clean profile (the gateway
+# deletes the cell when the session ends) and the pool grows with demand,
+# keeping two warm idle cells.
+apiVersion: chrome-cell.peterrauscher.dev/v1alpha1
+kind: BrowserPool
+metadata:
+  name: agents
+  namespace: chrome-cell
+spec:
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 20
+    minIdle: 2
+    scaleDownDelaySeconds: 120
+  cell:
+    image: ghcr.io/peterrauscher/chrome-cell:latest
+    env:
+    - name: TZ
+      value: UTC

@@ -1,0 +1,10 @@
+# The gateway requires this token on every API and desktop request once the
+# Secret exists. Change it before applying, or delete this file from the
+# kustomization to run without auth.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: chrome-cell-gateway
+type: Opaque
+stringData:
+  token: change-me

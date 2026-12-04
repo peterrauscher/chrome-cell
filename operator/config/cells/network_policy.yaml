@@ -1,0 +1,31 @@
+# Cells expose an unauthenticated browser (CDP on 9223, KasmVNC on 3000).
+# Only the gateway, and pods that opt in with chrome-cell.access/cdp: "true",
+# may reach them. Browsing needs open egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cells
+  labels:
+    app.kubernetes.io/name: chrome-cell
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: chrome-cell
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: chrome-cell-gateway
+    - podSelector:
+        matchLabels:
+          chrome-cell.access/cdp: "true"
+    ports:
+    - protocol: TCP
+      port: 9223
+    - protocol: TCP
+      port: 3000
+  egress:
+  - {}

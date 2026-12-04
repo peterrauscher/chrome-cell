@@ -49,6 +49,9 @@ linters:
           - lll
         path: api/*
       - linters:
+          - goconst
+        path: _test\.go
+      - linters:
           - dupl
           - lll
         path: internal/*

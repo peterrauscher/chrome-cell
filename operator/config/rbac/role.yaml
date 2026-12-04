@@ -8,14 +8,22 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - services
+  - pods
   verbs:
-  - create
   - delete
   - get
   - list
   - patch
-  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - create
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - apps
@@ -23,23 +31,17 @@ rules:
   - statefulsets
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - chrome-cell.peterrauscher.dev
   resources:
   - browserpools
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - chrome-cell.peterrauscher.dev
@@ -54,4 +56,10 @@ rules:
   verbs:
   - get
   - patch
-  - update
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch

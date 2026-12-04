@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+  namespace: system
+  labels:
+    app.kubernetes.io/name: chrome-cell-gateway
+---
+# The gateway leases cells by annotating their pods, and deletes ephemeral
+# cells when a session ends.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway
+  labels:
+    app.kubernetes.io/name: chrome-cell-gateway
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
+  - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway
+  labels:
+    app.kubernetes.io/name: chrome-cell-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway
+subjects:
+- kind: ServiceAccount
+  name: gateway
+  namespace: system

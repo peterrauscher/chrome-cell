@@ -52,9 +52,10 @@ Do not move files around. The CLI expects files in specific locations.
 ### Always Use CLI Commands
 Always use `kubebuilder create api` and `kubebuilder create webhook` to scaffold. Do NOT create files manually.
 
-### E2E Tests Require an Isolated Kind Cluster
-The e2e tests are designed to validate the solution in an isolated environment (similar to GitHub Actions CI).
-Ensure you run them against a dedicated [Kind](https://kind.sigs.k8s.io/) cluster (not your “real” dev/prod cluster).
+### End-to-End Tests Live at the Repository Root
+This module has no e2e suite of its own. The repo-level suite under `../test/e2e` (pytest + k3d)
+exercises the operator together with the gateway and cell image. Never point it, or anything
+else, at the user's own `chrome-cell-dev` k3d cluster.
 
 ## After Making Changes
 
@@ -148,7 +149,10 @@ make test              # Run unit tests (uses envtest: real K8s API + etcd)
 make run               # Run locally (uses current kubeconfig context)
 ```
 
-Tests use **Ginkgo + Gomega** (BDD style). Check `suite_test.go` for setup.
+Pure planning logic (`plan.go`) has plain `testing` table tests in `plan_test.go`; everything that
+needs an API server uses **Ginkgo + Gomega** on envtest (see `suite_test.go`). envtest runs no
+StatefulSet controller, kubelet or garbage collector: tests create cell pods and set their status
+themselves.
 
 ## Deployment Workflow
 
@@ -158,14 +162,14 @@ make manifests generate
 
 # 2. Build & deploy
 export IMG=<registry>/<project>:tag
-make docker-build docker-push IMG=$IMG  # Or: kind load docker-image $IMG --name <cluster>
+make docker-build docker-push IMG=$IMG  # Or: k3d image import $IMG -c <cluster>
 make deploy IMG=$IMG
 
 # 3. Test
 kubectl apply -k config/samples/
 
 # 4. Debug
-kubectl logs -n <project>-system deployment/<project>-controller-manager -c manager -f
+kubectl logs -n chrome-cell deployment/chrome-cell-controller-manager -c manager -f
 ```
 
 ### API Design
