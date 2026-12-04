@@ -49,8 +49,11 @@ type poolPlan struct {
 	// Create lists the ordinals to create, lowest first.
 	Create []int32
 	// Delete lists the conditional deletes to issue.
-	Delete  []deletion
-	Rollout rolloutStatus
+	Delete []deletion
+	// ClaimChecks lists the unleased, not-ready cells of a persistent pool
+	// whose profile claim the shell re-checks.
+	ClaimChecks []string
+	Rollout     rolloutStatus
 }
 
 // rolloutStatus explains the rollout for the UpToDate condition.
@@ -76,6 +79,7 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 		pool.Status.ScaleDown, p.Target, now)
 
 	ordinals := c.ordinals()
+	persistent := pool.Spec.Cell.Profile != nil
 
 	// A pod in a terminal phase never runs again. Delete it (unless a session
 	// still holds it; the gateway reaps that lease) and recreate its ordinal.
@@ -92,6 +96,11 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 			continue
 		}
 		live++
+		if persistent && !isLeased(pod) && !isReady(pod) {
+			// Its claim may be missing or lost; a cell Pending on it would
+			// otherwise wait forever.
+			p.ClaimChecks = append(p.ClaimChecks, pod.Name)
+		}
 	}
 
 	// waiting names a missing ordinal that cannot be created yet.
@@ -103,7 +112,6 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 		// claim is bound to that ordinal. An ephemeral cell has nothing to
 		// re-attach, so it takes the next free ordinal instead of waiting
 		// (also for a pod stuck terminating on a dead node).
-		persistent := pool.Spec.Cell.Profile != nil
 		need := p.Desired - live
 		for ordinal := int32(0); need > 0; ordinal++ {
 			pod, exists := c[ordinal]
@@ -119,6 +127,8 @@ func planPool(pool *chromecellv1alpha1.BrowserPool, c cells, hash string, now ti
 			}
 			need--
 		}
+	case live > p.Desired && persistent:
+		p.Delete = append(p.Delete, trailingVictims(c, ordinals, finished, live-p.Desired)...)
 	case live > p.Desired:
 		p.Delete = append(p.Delete, scaleDownVictims(c, ordinals, finished, hash, live-p.Desired)...)
 	}
@@ -193,10 +203,34 @@ func stabilize(
 	return pending.Replicas, nil, 0
 }
 
-// scaleDownVictims picks up to n unleased live cells: unready ones first,
-// then idle ones; within each, outdated cells first (they would be replaced
-// anyway), then the highest ordinal. Leased cells are never candidates; with
-// too few candidates the pool simply stays larger.
+// trailingVictims picks up to n live cells of a persistent pool from the
+// highest ordinal down and stops at the first leased one. A persistent cell's
+// ordinal is its profile's identity, so the pool keeps ordinals 0..desired-1
+// and never removes a lower cell to get around a leased higher one. The pool
+// stays larger until that session ends: its release deletes the pod, and the
+// ordinal is not recreated above the desired size.
+func trailingVictims(c cells, ordinals []int32, finished map[int32]bool, n int32) []deletion {
+	var victims []deletion
+	for _, ordinal := range slices.Backward(ordinals) {
+		if int32(len(victims)) == n {
+			break
+		}
+		pod := c[ordinal]
+		if isTerminating(pod) || finished[ordinal] {
+			continue
+		}
+		if isLeased(pod) {
+			break
+		}
+		victims = append(victims, deletion{Pod: pod, Reason: deleteScaleDown})
+	}
+	return victims
+}
+
+// scaleDownVictims picks up to n unleased live cells of an ephemeral pool:
+// unready ones first, then idle ones; within each, outdated cells first
+// (they would be replaced anyway), then the highest ordinal. Leased cells are
+// never candidates; with too few candidates the pool simply stays larger.
 func scaleDownVictims(c cells, ordinals []int32, finished map[int32]bool, hash string, n int32) []deletion {
 	// Buckets in deletion order: unready outdated, unready current, idle
 	// outdated, idle current.

@@ -15,6 +15,12 @@
 #
 # A leased cell that is not Ready may still be evicted (AlwaysAllow), so a
 # drain cannot hang on a browser that is dead anyway.
+#
+# Known gap: the budget covers cells that are leased when the eviction is
+# checked. An eviction of an idle cell that the API server has already
+# admitted can race a lease written in the same instant, and then delete the
+# newly leased cell. The window is the eviction handler's own time between
+# reading the pod and deleting it. Closing it would take an admission webhook.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

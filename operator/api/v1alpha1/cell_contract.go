@@ -47,6 +47,9 @@ const (
 	// ReasonProfileClaimTerminating: a cell waits for its profile claim, which
 	// is being deleted, to go away before it can be recreated with a new one.
 	ReasonProfileClaimTerminating = "ProfileClaimTerminating"
+	// ReasonProfileClaimLost: a cell's profile claim lost its volume. The
+	// operator deletes nothing; an administrator decides.
+	ReasonProfileClaimLost = "ProfileClaimLost"
 
 	// ConditionUpToDate is True when every cell runs the current pod template.
 	ConditionUpToDate         = "UpToDate"

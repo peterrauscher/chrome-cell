@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -69,31 +70,26 @@ func (r *BrowserPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(pool.Namespace), client.MatchingLabels(selectorLabels(pool.Name))); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list cells: %w", err)
+	plan, err := r.plan(ctx, r.Client, &pool, hash)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	plan := planPool(&pool, indexCells(pool.Name, pods.Items), hash, time.Now())
+	if len(plan.Create) > 0 {
+		// A cell created moments ago may be missing from the cache. Deletes
+		// are conditional and safe on a stale view, but a create at another
+		// ordinal is not, so plan creates from an authoritative list.
+		if plan, err = r.plan(ctx, r.APIReader, &pool, hash); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 
 	if err := r.Apply(ctx, desiredService(&pool), fieldOwner, client.ForceOwnership); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply service: %w", err)
 	}
 
-	// A cell that cannot be created does not stop the pass: the remaining
-	// cells, the deletes and status still go through.
-	lostRace := false
-	var problem *cellProblem
-	var createErr error
-	for _, ordinal := range plan.Create {
-		res, err := r.createCell(ctx, &pool, &template, hash, ordinal)
-		if err != nil {
-			createErr = errors.Join(createErr, err)
-			res.problem = &cellProblem{Reason: chromecellv1alpha1.ReasonCreateFailed, Message: err.Error()}
-		}
-		if problem == nil {
-			problem = res.problem
-		}
-		lostRace = lostRace || (!res.created && res.problem == nil)
+	problem, lostRace, createErr, err := r.createCells(ctx, &pool, &template, hash, &plan)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Status goes first, under an optimistic lock, and is written whenever a
@@ -133,7 +129,46 @@ func (r *BrowserPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// Back off through the controller's rate limiter.
 		return ctrl.Result{}, createErr
 	}
-	result := ctrl.Result{RequeueAfter: plan.RequeueAfter}
+	return requeue(&plan, lostRace, problem), nil
+}
+
+// createCells creates the planned cells and re-checks the planned profile
+// claims. A cell that cannot be created does not stop the pass: the deletes
+// and status still go through. The first rejected create (createErr) ends the
+// creates of this pass, since the rest would most likely be rejected the same
+// way. It returns the first problem met and whether a create lost a race; err
+// is a failure that ends the pass.
+func (r *BrowserPoolReconciler) createCells(
+	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, template *corev1.PodSpec, hash string, p *poolPlan,
+) (problem *cellProblem, lostRace bool, createErr, err error) {
+	for _, ordinal := range p.Create {
+		res, err := r.createCell(ctx, pool, template, hash, ordinal)
+		if err != nil {
+			createErr = err
+			problem = &cellProblem{Reason: chromecellv1alpha1.ReasonCreateFailed, Message: err.Error()}
+			break
+		}
+		if problem == nil {
+			problem = res.problem
+		}
+		lostRace = lostRace || (!res.created && res.problem == nil)
+	}
+	for _, cell := range p.ClaimChecks {
+		claimProblem, err := r.ensureProfileClaim(ctx, pool, cell)
+		if err != nil {
+			return nil, false, nil, errors.Join(createErr, err)
+		}
+		if problem == nil {
+			problem = claimProblem
+		}
+	}
+	return problem, lostRace, createErr, nil
+}
+
+// requeue schedules the next pass: at the scale-down deadline, sooner after a
+// lost race, and within blockedRetry while a cell is blocked.
+func requeue(p *poolPlan, lostRace bool, problem *cellProblem) ctrl.Result {
+	result := ctrl.Result{RequeueAfter: p.RequeueAfter}
 	retry := time.Duration(0)
 	switch {
 	case lostRace:
@@ -144,7 +179,7 @@ func (r *BrowserPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if retry > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > retry) {
 		result.RequeueAfter = retry
 	}
-	return result, nil
+	return result
 }
 
 // createResult is the outcome of one cell create that returned no error.
@@ -194,6 +229,14 @@ func (r *BrowserPoolReconciler) ensureProfileClaim(
 			Message: fmt.Sprintf("Cell %s waits for its profile claim %s to finish deleting; it then gets a new, empty one",
 				cell, claim.Name),
 		}, nil
+	case err == nil && existing.Status.Phase == corev1.ClaimLost:
+		// The claim's volume is gone. Deleting the claim would discard the
+		// record of the profile, so that is left to an administrator.
+		return &cellProblem{
+			Reason: chromecellv1alpha1.ReasonProfileClaimLost,
+			Message: fmt.Sprintf("Profile claim %s of cell %s is Lost: its volume no longer exists; "+
+				"delete the claim to give the cell a new, empty profile", claim.Name, cell),
+		}, nil
 	case err == nil:
 		return nil, nil
 	case !apierrors.IsNotFound(err):
@@ -205,26 +248,56 @@ func (r *BrowserPoolReconciler) ensureProfileClaim(
 	return nil, nil
 }
 
-// nameTaken explains a create that found the name taken. The pod is either
-// this pool's cell missing from a stale cache (re-plan), or a pod the operator
-// does not manage, which the cache never shows.
+// nameTaken explains a create that found the name taken. The pod is this
+// pool's cell missing from a stale cache (re-plan), this pool's pod without
+// the labels that make it a cell, or a pod the pool does not own. The cache
+// never shows the last two.
 func (r *BrowserPoolReconciler) nameTaken(
 	ctx context.Context, pool *chromecellv1alpha1.BrowserPool, name string,
 ) (createResult, error) {
 	var pod corev1.Pod
 	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: pool.Namespace, Name: name}, &pod)
-	if apierrors.IsNotFound(err) || (err == nil && metav1.IsControlledBy(&pod, pool)) {
+	if apierrors.IsNotFound(err) {
 		logf.FromContext(ctx).V(1).Info("Cell changed since observed, re-planning", "pod", name)
 		return createResult{}, nil
 	}
 	if err != nil {
 		return createResult{}, fmt.Errorf("get pod %s: %w", name, err)
 	}
-	return createResult{problem: &cellProblem{
-		Reason: chromecellv1alpha1.ReasonCellNameTaken,
-		Message: fmt.Sprintf("Pod %s holds the name of a cell of this pool but is not one of its cells; "+
-			"delete it so the cell can be created", name),
-	}}, nil
+	owned := metav1.IsControlledBy(&pod, pool)
+	if owned && hasLabels(pod.Labels, cellLabels(pool.Name)) {
+		logf.FromContext(ctx).V(1).Info("Cell changed since observed, re-planning", "pod", name)
+		return createResult{}, nil
+	}
+	message := fmt.Sprintf("Pod %s holds the name of a cell of this pool but is not one of its cells; "+
+		"delete it so the cell can be created", name)
+	if owned {
+		message = fmt.Sprintf("Pod %s belongs to this pool but lost its cell labels (%s); "+
+			"restore them or delete the pod so the cell can be recreated",
+			name, labels.SelectorFromSet(cellLabels(pool.Name)))
+	}
+	return createResult{problem: &cellProblem{Reason: chromecellv1alpha1.ReasonCellNameTaken, Message: message}}, nil
+}
+
+func hasLabels(have, want map[string]string) bool {
+	for k, v := range want {
+		if have[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// plan lists the pool's cells through reader and plans this pass.
+func (r *BrowserPoolReconciler) plan(
+	ctx context.Context, reader client.Reader, pool *chromecellv1alpha1.BrowserPool, hash string,
+) (poolPlan, error) {
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods, client.InNamespace(pool.Namespace),
+		client.MatchingLabels(selectorLabels(pool.Name))); err != nil {
+		return poolPlan{}, fmt.Errorf("list cells: %w", err)
+	}
+	return planPool(pool, indexCells(pool.Name, pods.Items), hash, time.Now()), nil
 }
 
 // deleteCell deletes a pod only if it is exactly the object the plan saw

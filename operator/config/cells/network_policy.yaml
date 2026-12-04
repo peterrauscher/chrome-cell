@@ -5,10 +5,18 @@
 # Egress: the browser runs pages from anywhere, so it must not reach
 # cluster-internal addresses (the gateway, the Kubernetes API, cloud metadata
 # at 169.254.169.254, other services and pods). Cells may resolve names
-# through kube-dns and reach every public address. Private, loopback,
-# link-local, CGNAT and IPv6 ULA ranges are excluded. A cluster DNS that is not
-# kube-system/k8s-app=kube-dns, or NodeLocal DNSCache on a link-local address,
-# needs its own rule.
+# through kube-dns and reach every public address.
+#
+# The except lists cover address ranges, not your cluster: RFC 1918 private
+# IPv4, CGNAT, link-local, loopback and IPv6 ULA/link-local. A cluster whose
+# pod or Service CIDRs, node addresses or internal endpoints lie outside them
+# (public IPv4 ranges, global IPv6) must add those CIDRs to the except lists,
+# or cells can reach them (k8s/homelab/cells-cluster-cidrs.yaml shows the
+# patch). Standard NetworkPolicy also does not restrict traffic from a pod to
+# its own node; protect node ports and host services separately.
+#
+# A cluster DNS that is not kube-system/k8s-app=kube-dns, or NodeLocal
+# DNSCache on a link-local address, needs its own rule.
 #
 # To let cells browse LAN sites, add an egress rule for your LAN range in an
 # overlay (see k8s/homelab/cells-lan-egress.yaml). That also opens the nodes on

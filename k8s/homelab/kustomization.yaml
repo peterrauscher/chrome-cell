@@ -56,3 +56,9 @@ patches:
 #   target:
 #     kind: NetworkPolicy
 #     name: chrome-cell-cells
+# Uncomment if your pod or Service CIDRs lie outside the private ranges (edit
+# the CIDRs in the file first), so cells cannot reach them.
+# - path: cells-cluster-cidrs.yaml
+#   target:
+#     kind: NetworkPolicy
+#     name: chrome-cell-cells

@@ -110,6 +110,7 @@ type summary struct {
 	Outdated        int32
 	Replacing       string
 	WaitingFor      string
+	ClaimChecks     []string
 }
 
 var reasonNames = map[deleteReason]string{deleteFinished: "finished", deleteScaleDown: "scale", deleteRollout: "rollout"}
@@ -126,6 +127,7 @@ func summarize(p poolPlan) summary {
 		Target: p.Target, Desired: p.Desired, Create: p.Create, Delete: deletes,
 		ScaleDown: p.ScaleDown, RequeueAfter: p.RequeueAfter,
 		Outdated: p.Rollout.Outdated, Replacing: p.Rollout.Replacing, WaitingFor: p.Rollout.WaitingFor,
+		ClaimChecks: p.ClaimChecks,
 	}
 }
 
@@ -186,6 +188,30 @@ func TestPlanPool(t *testing.T) {
 		name: "a leased failed pod is left to the gateway",
 		pool: fixedPool(2), pods: []*corev1.Pod{cell(0, failed, leased), cell(1)},
 		want: summary{Target: 2, Desired: 2},
+	}, {
+		name: "a persistent pool shrinks its idle tail from the top",
+		pool: persistentPool(2), pods: idleCells(0, 1, 2, 3),
+		want: summary{Target: 2, Desired: 2, Delete: []string{"scale:pool-3", "scale:pool-2"}},
+	}, {
+		name: "a persistent pool with a leased top cell waits instead of removing lower cells",
+		pool: persistentPool(2), pods: []*corev1.Pod{cell(0), cell(1), cell(2), cell(3, leased)},
+		want: summary{Target: 2, Desired: 2},
+	}, {
+		name: "a persistent pool shrinks once the top session has released its cell",
+		pool: persistentPool(2), pods: idleCells(0, 1, 2),
+		want: summary{Target: 2, Desired: 2, Delete: []string{"scale:pool-2"}},
+	}, {
+		name: "a persistent pool never removes an outdated low ordinal to shrink",
+		pool: persistentPool(2), pods: []*corev1.Pod{cell(0, outdated), cell(1), cell(2)},
+		want: summary{Target: 2, Desired: 2, Delete: []string{"scale:pool-2"}, Outdated: 1, WaitingFor: "pool-2"},
+	}, {
+		name: "a persistent pool recreates a replaced cell at the same ordinal",
+		pool: persistentPool(2), pods: idleCells(1),
+		want: summary{Target: 2, Desired: 2, Create: []int32{0}},
+	}, {
+		name: "a persistent pool re-checks the claims of its unleased unready cells",
+		pool: persistentPool(3), pods: []*corev1.Pod{cell(0, unready), cell(1, unready, leased), cell(2)},
+		want: summary{Target: 3, Desired: 3, ClaimChecks: []string{"pool-0"}},
 	}, {
 		name: "an empty autoscaled pool wakes through minIdle",
 		pool: autoscaledPool(60, 0, nil),

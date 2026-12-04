@@ -131,6 +131,12 @@ type CellSpec struct {
 	// (kubectl delete -k config/default deletes namespace chrome-cell). Unset,
 	// /config is an emptyDir and the profile is wiped before every browser
 	// start. Immutable.
+	//
+	// A cell's ordinal is its profile's identity, so a persistent pool keeps
+	// ordinals 0..N-1: it shrinks from the highest ordinal down and stops at
+	// the first leased cell, never removing a lower one to get around it. A
+	// shrinking persistent pool may therefore stay larger until its top cells
+	// are released.
 	// +optional
 	Profile *ProfileSpec `json:"profile,omitempty"`
 

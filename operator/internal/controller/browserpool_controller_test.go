@@ -91,6 +91,13 @@ var _ = Describe("BrowserPool controller", func() {
 		patched.Labels[chromecellv1alpha1.LabelLeased] = "true"
 		Expect(k8sClient.Patch(ctx, patched, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))).To(Succeed())
 	}
+	// intercept makes the reconciler's cached client misbehave as funcs say;
+	// its APIReader stays authoritative.
+	intercept := func(funcs interceptor.Funcs) {
+		watching, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		r.Client = interceptor.NewClient(watching, funcs)
+	}
 
 	Context("CRD schema", func() {
 		It("applies defaults", func() {
@@ -301,7 +308,17 @@ var _ = Describe("BrowserPool controller", func() {
 				Name: ns, Labels: map[string]string{"pod-security.kubernetes.io/enforce": "baseline"},
 			}}, client.Merge)).To(Succeed())
 			pool := createPool("rejected", chromecellv1alpha1.BrowserPoolSpec{
-				Cell: chromecellv1alpha1.CellSpec{ChromeSandbox: true},
+				Replicas: ptr.To[int32](3),
+				Cell:     chromecellv1alpha1.CellSpec{ChromeSandbox: true},
+			})
+			podCreates := 0
+			intercept(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						podCreates++
+					}
+					return c.Create(ctx, obj, opts...)
+				},
 			})
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
 			Expect(err).To(MatchError(ContainSubstring("violates PodSecurity")))
@@ -310,7 +327,8 @@ var _ = Describe("BrowserPool controller", func() {
 			Expect(ready).NotTo(BeNil())
 			Expect(ready.Reason).To(Equal(chromecellv1alpha1.ReasonCreateFailed))
 			Expect(ready.Message).To(ContainSubstring("violates PodSecurity"))
-			Expect(pool.Status.DesiredReplicas).To(BeEquivalentTo(1))
+			Expect(pool.Status.DesiredReplicas).To(BeEquivalentTo(3))
+			Expect(podCreates).To(Equal(1), "the first rejected create ends the creates of the pass")
 		})
 
 		It("backs off from a pod it does not manage that holds a cell's name", func() {
@@ -369,9 +387,7 @@ var _ = Describe("BrowserPool controller", func() {
 			// Another writer moves the pool on; the cache has not caught up.
 			pool.Status.IdleReplicas = 7
 			Expect(k8sClient.Status().Update(ctx, pool)).To(Succeed())
-			watching, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
-			Expect(err).NotTo(HaveOccurred())
-			r.Client = interceptor.NewClient(watching, interceptor.Funcs{
+			intercept(interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if p, ok := obj.(*chromecellv1alpha1.BrowserPool); ok {
 						stale.DeepCopyInto(p)
@@ -385,6 +401,67 @@ var _ = Describe("BrowserPool controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(raceRetry))
 			Expect(listCells(pool.Name)).To(HaveLen(2))
+		})
+
+		It("plans creates from the API server, not from a stale cache", func() {
+			pool := createPool("dup", chromecellv1alpha1.BrowserPoolSpec{})
+			template, hash, err := cellTemplate(pool)
+			Expect(err).NotTo(HaveOccurred())
+			// A cell at ordinal 1 exists, for example created after its
+			// predecessor at 0 was still terminating; the cache has not seen it.
+			Expect(k8sClient.Create(ctx, cellPod(pool, &template, hash, 1))).To(Succeed())
+			intercept(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok {
+						return nil
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+			reconcilePool(pool)
+			Expect(listCells(pool.Name)).To(ConsistOf(HaveField("Name", "dup-1")))
+		})
+
+		It("recreates a missing claim of a pending persistent cell and reports a Lost one", func() {
+			pool := createPool("pending", chromecellv1alpha1.BrowserPoolSpec{
+				Cell: chromecellv1alpha1.CellSpec{Profile: &chromecellv1alpha1.ProfileSpec{}},
+			})
+			reconcilePool(pool)
+			claim := &corev1.PersistentVolumeClaim{}
+			get(claim, "config-pending-0")
+			first := claim.UID
+			claim.Finalizers = nil
+			Expect(k8sClient.Update(ctx, claim)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, claim)).To(Succeed())
+
+			reconcilePool(pool)
+			get(claim, "config-pending-0")
+			Expect(claim.UID).NotTo(Equal(first))
+
+			claim.Status.Phase = corev1.ClaimLost
+			Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
+			reconcilePool(pool)
+			ready := meta.FindStatusCondition(pool.Status.Conditions, chromecellv1alpha1.ConditionReady)
+			Expect(ready.Reason).To(Equal(chromecellv1alpha1.ReasonProfileClaimLost))
+			get(claim, "config-pending-0")
+			Expect(claim.DeletionTimestamp).To(BeNil())
+		})
+
+		It("reports its own pod that lost its cell labels and backs off", func() {
+			pool := createPool("unlabeled", chromecellv1alpha1.BrowserPoolSpec{})
+			reconcilePool(pool)
+			pod := &corev1.Pod{}
+			get(pod, "unlabeled-0")
+			delete(pod.Labels, chromecellv1alpha1.LabelInstance)
+			Expect(k8sClient.Update(ctx, pod)).To(Succeed())
+
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(blockedRetry))
+			get(pool, pool.Name)
+			ready := meta.FindStatusCondition(pool.Status.Conditions, chromecellv1alpha1.ConditionReady)
+			Expect(ready.Reason).To(Equal(chromecellv1alpha1.ReasonCellNameTaken))
+			Expect(ready.Message).To(ContainSubstring("lost its cell labels"))
 		})
 
 		It("tolerates a create for a cell that already exists", func() {

@@ -16,6 +16,11 @@ deliberate cases:
   so a drain cannot hang on a dead browser);
 - involuntary disruptions such as a node failure.
 
+Known gap: the PodDisruptionBudget covers cells that are leased when an eviction is checked. An
+eviction of an idle cell that the API server has already admitted can race a lease written in the
+same instant and delete the newly leased cell; the window is the eviction handler's own time
+between reading the pod and deleting it. Closing it would take an admission webhook.
+
 `kubectl delete -k config/default` (or `make undeploy`) deletes namespace `chrome-cell`, and with
 it every profile claim.
 
@@ -29,7 +34,10 @@ operator, the gateway, and the cells' NetworkPolicy and PodDisruptionBudget into
 - The NetworkPolicy admits ingress to 9223 and 3000 from the gateway and from pods labeled
   `chrome-cell.access/cdp: "true"`. Egress is DNS to kube-dns plus public addresses only: pages
   cannot reach the gateway, the Kubernetes API, cloud metadata or anything else on private,
-  loopback, link-local, CGNAT or ULA ranges. Open a LAN range in an overlay
+  loopback, link-local, CGNAT or ULA ranges. Those exceptions are address ranges, not your
+  cluster: if its pod or Service CIDRs lie outside them (public IPv4, global IPv6), add them to the
+  except lists (`k8s/homelab/cells-cluster-cidrs.yaml`). Standard NetworkPolicy does not restrict
+  traffic to the pod's own node. Open a LAN range in an overlay
   (`k8s/homelab/cells-lan-egress.yaml` shows how).
 - The PodDisruptionBudget refuses evictions of Ready cells labeled `leased=true`. It uses an
   integer `minAvailable` no pool can reach rather than `maxUnavailable: 0`: with `maxUnavailable`
@@ -77,20 +85,27 @@ meantime makes the delete fail and the cell survives. That conditional delete is
 whole compare-and-swap; no other controller acts on its behalf.
 
 Order within a pass: creates, then the status patch under an optimistic lock, then the deletes.
-When deletes follow, the status patch is sent even if status did not change, so a plan made from a
-stale cached pool (an old desired size or scale-down window) or by a second leader conflicts there
-and its deletes are skipped. A write that loses a race (a conflicting delete or status patch, a
-create of a name that turns out to be this pool's cell) re-plans after a second.
+Creates are planned from an authoritative list of the pool's pods (one uncached list, only when
+the cached view asks for a create), so a cell created moments ago and not yet in the cache is
+counted and its ordinal taken. When deletes follow, the status patch is sent even if status did
+not change, so a plan made from a stale cached pool (an old desired size or scale-down window) or
+by a second leader conflicts there and its deletes are skipped. A write that loses a race (a
+conflicting delete or status patch, a create of a name that turns out to be this pool's cell)
+re-plans after a second.
 
-A cell that cannot be created does not stop the pass:
+A cell that cannot be created does not stop the pass; the deletes and the status patch still go
+through. The first rejected create ends the creates of that pass.
 
 | cause | `Ready` reason | handling |
 | --- | --- | --- |
 | API server rejects the pod or claim (Pod Security, quota, ...) | `CreateFailed` | Warning event, error returned for backoff |
-| a pod the pool does not own holds the cell's name | `CellNameTaken` | Warning event, retry in 30 s |
+| a pod the pool does not own holds the cell's name, or the pool's own pod lost its cell labels | `CellNameTaken` | Warning event, retry in 30 s |
 | the cell's profile claim is being deleted | `ProfileClaimTerminating` | Warning event, retry in 30 s; then a new, empty claim |
+| the cell's profile claim is `Lost` | `ProfileClaimLost` | Warning event, retry in 30 s; nothing is deleted |
 
-The Warning event is emitted once per distinct message.
+The Warning event is emitted once per distinct message. On every pass a persistent pool also
+re-checks the claim of each unleased cell that is not Ready: a missing claim is recreated (a cell
+Pending on it then starts), a `Lost` or terminating one is reported as above.
 
 Sizing:
 
@@ -103,9 +118,14 @@ Sizing:
 - Below the desired size: create pods at the lowest ordinals that are not live. In a persistent
   pool an ordinal whose old pod is still terminating waits for it, so the cell gets its own
   profile claim back. An ephemeral pool takes the next free ordinal instead.
-- Above it: delete unleased cells, unready ones first, then idle ones; within each, outdated cells
-  first, then the highest ordinal. With only leased cells left, the pool stays larger until
-  sessions end.
+- Above it, ephemeral pools: delete unleased cells, unready ones first, then idle ones; within
+  each, outdated cells first, then the highest ordinal. With only leased cells left, the pool
+  stays larger until sessions end.
+- Above it, persistent pools: a cell's ordinal is its profile's identity, so the pool keeps
+  ordinals `0..N-1`. It removes cells from the highest ordinal down, whatever their readiness or
+  template, and stops at the first leased one; it never removes a lower cell to get around it.
+  A shrinking persistent pool may therefore stay larger until its top cells are released: the
+  release deletes the pod, and the ordinal is not recreated above the desired size.
 - Pods in a terminal phase (`Failed`, `Succeeded`, for example after an eviction) are deleted if
   unleased and recreated.
 
