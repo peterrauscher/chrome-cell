@@ -37,8 +37,9 @@ async def healthz(_: web.Request) -> web.Response:
 
 
 async def readyz(request: web.Request) -> web.Response:
-    synced = _gateway(request).store.synced
-    return web.json_response({"ok": synced}, status=200 if synced else 503)
+    gateway = _gateway(request)
+    ready = gateway.store.synced and not gateway.draining
+    return web.json_response({"ok": ready}, status=200 if ready else 503)
 
 
 async def metrics(request: web.Request) -> web.Response:

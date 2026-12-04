@@ -29,6 +29,8 @@ async def error_middleware(request: web.Request, handler: Handler) -> web.Stream
     except GatewayError as exc:
         response = error_response(exc.status, exc.code, exc.message)
         response.headers.update(exc.headers)
+        if exc.close_connection:
+            response.force_close()
         return response
     except web.HTTPException as exc:
         if exc.status < 400:

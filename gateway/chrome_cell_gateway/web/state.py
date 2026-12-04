@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 import aiohttp
 from aiohttp import web
+from aiohttp.typedefs import Handler
 
 from ..cast import CastService
 from ..closing import close_within
@@ -37,6 +38,8 @@ class Gateway:
     sessions: SessionService
     casts: CastService
     websockets: weakref.WeakSet[web.WebSocketResponse] = field(default_factory=weakref.WeakSet)
+    # Draining: /readyz fails so load balancers route elsewhere; everything else still works.
+    draining: bool = False
     shutting_down: bool = False
 
     def base(self, request: web.Request) -> PublicBase:
@@ -61,10 +64,17 @@ class Gateway:
         self.websockets.add(ws)
         return True
 
+    def drain(self) -> None:
+        self.draining = True
+
     async def shut_down(self) -> None:
-        """Refuse new sockets and close every open one. Runs before aiohttp waits for handlers,
-        so open sockets do not stall shutdown."""
-        self.shutting_down = True
+        """Answer every new request with 503, end waiting acquires, close every socket.
+
+        Runs before aiohttp stops listening and waits for handlers, so nothing in flight can
+        stall shutdown. Calling it again is harmless.
+        """
+        self.draining = self.shutting_down = True
+        self.sessions.refuse_acquires()
         await asyncio.gather(
             *(
                 close_within(ws, code=CLOSE_GOING_AWAY, message=_GOING_AWAY)
@@ -76,3 +86,12 @@ class Gateway:
 
 _GOING_AWAY = b"gateway shutting down"
 GATEWAY = web.AppKey("gateway", Gateway)
+
+
+@web.middleware
+async def refuse_when_shutting_down(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Once shutdown began, answer at once with 503 and `Connection: close`: the client retries
+    on a new connection, which reaches another replica. Liveness stays truthful."""
+    if request.path != "/healthz" and request.app[GATEWAY].shutting_down:
+        raise ShuttingDown("the gateway is shutting down; retry")
+    return await handler(request)

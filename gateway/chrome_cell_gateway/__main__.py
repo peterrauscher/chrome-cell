@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import logging
+import asyncio
 import sys
 
-from aiohttp import web
-
-from . import logs
+from . import logs, server
 from .app import create_app
 from .config import ConfigError, Settings
-
-# Kubernetes sends SIGTERM and waits terminationGracePeriodSeconds (30 by default).
-_SHUTDOWN_TIMEOUT = 20.0
 
 
 def main() -> None:
@@ -22,14 +17,12 @@ def main() -> None:
         print(f"chrome-cell-gateway: invalid configuration: {exc}", file=sys.stderr)
         sys.exit(2)
     logs.configure(settings.log_level)
-    web.run_app(
-        create_app(settings),
-        host=settings.listen_host,
-        port=settings.listen_port,
-        access_log=logging.getLogger("chrome_cell_gateway.access"),
-        access_log_class=logs.AccessLogger,
-        shutdown_timeout=_SHUTDOWN_TIMEOUT,
-        print=None,
+    # Only a Service needs time to stop routing here; a single static gateway has no peer.
+    lame_duck = server.LAME_DUCK_SECONDS if settings.kubernetes is not None else 0.0
+    asyncio.run(
+        server.serve(
+            create_app(settings), settings.listen_host, settings.listen_port, lame_duck=lame_duck
+        )
     )
 
 

@@ -25,7 +25,7 @@ from .store import (
 from .web import rest, streams
 from .web.auth import auth_middleware, cell_peer_guard, no_referrer
 from .web.errors import error_middleware
-from .web.state import GATEWAY, Gateway, PauseLimits
+from .web.state import GATEWAY, Gateway, PauseLimits, refuse_when_shutting_down
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ def create_app(
     pause_limits: PauseLimits | None = None,
     reap_interval: float = 5.0,
 ) -> web.Application:
-    middlewares = [error_middleware, cell_peer_guard]
+    middlewares = [error_middleware, cell_peer_guard, refuse_when_shutting_down]
     if settings.token is not None:
         middlewares.append(auth_middleware(settings.token, settings.public_url))
     app = web.Application(

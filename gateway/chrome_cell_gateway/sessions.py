@@ -27,6 +27,7 @@ from .errors import (
     NoCapacity,
     NotReady,
     SessionNotFound,
+    ShuttingDown,
     StoreUnavailable,
 )
 from .metrics import Metrics
@@ -174,6 +175,7 @@ class SessionService:
         self._releases: dict[tuple[str, str], asyncio.Task[bool]] = {}
         self._background: set[asyncio.Task[Any]] = set()
         self._reaper: asyncio.Task[None] | None = None
+        self._refusing = False
         self._unsubscribe: Callable[[], None] | None = None
 
     async def start(self) -> None:
@@ -245,6 +247,11 @@ class SessionService:
         finally:
             self._metrics.acquired.labels(pool, result).inc()
             self._metrics.acquire_seconds.observe(loop.time() - started)
+
+    def refuse_acquires(self) -> None:
+        """From now on acquires fail with ShuttingDown, waiting ones included."""
+        self._refusing = True
+        self._store.wake_waiters()
 
     async def keepalive(self, session_id: str) -> Cell:
         return await self._update(session_id, lambda lease: lease.renewed(self._clock()))
@@ -333,6 +340,8 @@ class SessionService:
             raise CellNotFound(f"no cell {request.cell}")
         loop = asyncio.get_running_loop()
         while True:
+            if self._refusing:
+                raise ShuttingDown("the gateway is shutting down; retry elsewhere")
             generation = self._store.generation
             cell = await self._claim_first(request)
             if cell is not None:

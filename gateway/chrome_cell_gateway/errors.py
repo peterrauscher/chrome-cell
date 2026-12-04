@@ -11,6 +11,8 @@ class GatewayError(Exception):
     status = 500
     code = "internal"
     headers: ClassVar[Mapping[str, str]] = MappingProxyType({})
+    # Answer with `Connection: close`, so the client reconnects (maybe elsewhere).
+    close_connection: ClassVar[bool] = False
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -81,7 +83,8 @@ class ShuttingDown(GatewayError):
 
     status = 503
     code = "shutting_down"
-    headers = MappingProxyType({"Retry-After": "1", "Connection": "close"})
+    headers = MappingProxyType({"Retry-After": "1"})
+    close_connection = True
 
 
 class StoreUnavailable(GatewayError):

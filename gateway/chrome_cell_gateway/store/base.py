@@ -108,6 +108,13 @@ class CellStore(ABC):
         finally:
             self._waiters.discard(waiter)
 
+    def wake_waiters(self) -> None:
+        """Return every pending `wait_for_change` now, as if something had changed."""
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        self._waiters.clear()
+
     def _advance(self, name: str, version: str) -> bool:
         """Record an observation; False if it is not newer than what was already seen."""
         number = version_number(version)
@@ -152,10 +159,7 @@ class CellStore(ABC):
 
     def _emit(self, old: Cell | None, new: Cell | None) -> None:
         self._generation += 1
-        for waiter in self._waiters:
-            if not waiter.done():
-                waiter.set_result(None)
-        self._waiters.clear()
+        self.wake_waiters()
         for listener in tuple(self._listeners):
             try:
                 listener(old, new)
